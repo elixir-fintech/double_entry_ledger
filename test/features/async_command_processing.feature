@@ -1,4 +1,3 @@
-@wip
 Feature: Asynchronous command processing
   Commands submitted for asynchronous processing are stored durably
   with a pending queue item and returned immediately. The command

@@ -1,0 +1,191 @@
+defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps do
+  @moduledoc """
+  Step definitions for async_command_processing.feature, and the
+  enqueue and queue-processing steps other features share.
+
+  Commands are enqueued through `CommandApi.create_from_params/1`, which
+  stores them with a `:pending` queue item and returns at once. "The
+  command" is the most recently enqueued one, kept as `:command`;
+  `:commands` holds every command the scenario enqueued, in order.
+
+  Processing does what `InstanceMonitor` does on discovery: acquire the
+  ledger's lease, start an `InstanceProcessor` with the grant, and wait
+  for it to drain the queue, release the lease and stop normally.
+  """
+
+  use Cucumber.StepDefinition
+  import ExUnit.Assertions
+  import Ecto.Query, only: [from: 2]
+
+  alias DoubleEntryLedger.Apis.CommandApi
+  alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Lease}
+  alias DoubleEntryLedger.{CommandQueueItem, JournalEvent, Repo, Transaction}
+  alias DoubleEntryLedger.Stores.CommandStore
+
+  step "I enqueue a create transaction command from {string} with idempotency key {string} with entries:",
+       %{args: [source, idempk]} = context do
+    enqueue!(context, create_transaction_params(context, source, idempk, :posted))
+  end
+
+  step "I enqueue a create transaction command from {string} with idempotency key {string} with payload status {atom} with entries:",
+       %{args: [source, idempk, status]} = context do
+    enqueue!(context, create_transaction_params(context, source, idempk, status))
+  end
+
+  step "I enqueue an update transaction command from {string} with idempotency key {string} and update idempotency key {string} to {atom}",
+       %{args: [source, idempk, update_idempk, status]} = context do
+    enqueue!(context, %{
+      "action" => "update_transaction",
+      "source" => source,
+      "source_idempk" => idempk,
+      "update_idempk" => update_idempk,
+      "payload" => %{"status" => status}
+    })
+  end
+
+  step "I enqueue an update account command from {string} for {string} with description {string}",
+       %{args: [source, address, description]} = context do
+    enqueue!(context, %{
+      "action" => "update_account",
+      "source" => source,
+      "account_address" => address,
+      "payload" => %{"description" => description}
+    })
+  end
+
+  step "the command queue processes the ledger's commands", context do
+    instance_id = context.instance.id
+
+    {:ok, grant, info} = Lease.acquire(instance_id, Lease.owner_id("cucumber"))
+    Lease.emit_acquisition_events(grant, info)
+
+    {:ok, pid} = InstanceProcessor.start_link(instance_id: instance_id, grant: grant)
+    ref = Process.monitor(pid)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+    context
+  end
+
+  step "the command queue is idle", context do
+    registry = DoubleEntryLedger.CommandQueue.Registry
+    assert Registry.lookup(registry, context.instance.id) == []
+    context
+  end
+
+  step "the command is stored with queue item status {atom}",
+       %{args: [status]} = context do
+    assert reload_command(context).command_queue_item.status == status
+    context
+  end
+
+  step "the command's queue item status is {atom}", %{args: [status]} = context do
+    assert reload_command(context).command_queue_item.status == status
+    context
+  end
+
+  step "the ledger instance has {int} transaction(s)", %{args: [expected]} = context do
+    query = from(t in Transaction, where: t.instance_id == ^context.instance.id)
+    assert Repo.aggregate(query, :count) == expected
+    context
+  end
+
+  step "the ledger instance has {int} journal event(s)", %{args: [expected]} = context do
+    query = from(j in JournalEvent, where: j.instance_id == ^context.instance.id)
+    assert Repo.aggregate(query, :count) == expected
+    context
+  end
+
+  step "a posted transaction exists", context do
+    query =
+      from(t in Transaction,
+        where: t.instance_id == ^context.instance.id and t.status == :posted
+      )
+
+    assert Repo.exists?(query)
+    context
+  end
+
+  step "the journal event links the command to its transaction", context do
+    assert [transaction] =
+             Repo.all(from(t in Transaction, where: t.instance_id == ^context.instance.id))
+
+    journal_event = Repo.get_by!(JournalEvent, command_id: context.command.id)
+    assert journal_event.transaction_id == transaction.id
+    context
+  end
+
+  # The queue trigger stamps `processing_started_at` with
+  # `statement_timestamp()`, so claims made one after another inside the
+  # scenario's sandbox transaction still get increasing timestamps.
+  step "the commands are processed in queue position order", context do
+    ids = Enum.map(context.commands, & &1.id)
+
+    items =
+      Repo.all(
+        from(q in CommandQueueItem,
+          where: q.command_id in ^ids,
+          order_by: q.queue_position
+        )
+      )
+
+    assert Enum.map(items, & &1.status) == Enum.map(ids, fn _ -> :processed end)
+
+    started = Enum.map(items, & &1.processing_started_at)
+    assert started == Enum.sort(started, DateTime)
+    context
+  end
+
+  step "the command store lists the command for the instance", context do
+    assert {:ok, {commands, _meta}} = CommandStore.list_for_instance(context.instance)
+    assert context.command.id in Enum.map(commands, & &1.id)
+    context
+  end
+
+  step "the command store returns the command with its queue item", context do
+    command =
+      CommandStore.get_by_instance_address_and_id(context.instance.address, context.command.id)
+
+    assert %CommandQueueItem{status: :processed} = command.command_queue_item
+    context
+  end
+
+  step "the transaction status is {atom}", %{args: [status]} = context do
+    assert %Transaction{} = transaction = reload_command(context).transaction
+    assert transaction.status == status
+    context
+  end
+
+  defp create_transaction_params(context, source, idempk, status) do
+    %{
+      "action" => "create_transaction",
+      "source" => source,
+      "source_idempk" => idempk,
+      "payload" => %{"status" => status, "entries" => entries(context.datatable.maps)}
+    }
+  end
+
+  defp entries(rows) do
+    Enum.map(rows, fn row ->
+      %{
+        "account_address" => row["account"],
+        "amount" => String.to_integer(row["amount"]),
+        "currency" => row["currency"]
+      }
+    end)
+  end
+
+  defp enqueue!(context, params) do
+    params = Map.put(params, "instance_address", context.instance.address)
+    assert {:ok, command} = CommandApi.create_from_params(params)
+
+    context
+    |> Map.put(:command, command)
+    |> Map.update(:commands, [command], &(&1 ++ [command]))
+  end
+
+  defp reload_command(context) do
+    command = CommandStore.get_by_id(context.command.id)
+    assert command != nil, "command #{context.command.id} is not stored"
+    command
+  end
+end
