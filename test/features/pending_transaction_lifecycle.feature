@@ -1,4 +1,3 @@
-@wip
 Feature: Pending transaction lifecycle
   Pending transactions model holds and authorizations. They move
   pending balances on creation, can be edited while pending, and must
@@ -42,6 +41,7 @@ Feature: Pending transaction lifecycle
     And the pending balance of "cash:eur" is 20000
 
 
+  @wip
   Scenario: An edit that changes the accounts of a hold is rejected
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And an asset account "savings:eur" in EUR
@@ -78,17 +78,20 @@ Feature: Pending transaction lifecycle
     When I attempt to create an archived transaction of 20000 EUR between "cash:eur" and "capital:eur"
     Then the transaction is rejected with an error containing "archived"
 
+  @wip
   Scenario: A posted transaction cannot be updated
     Given I create a posted transaction of 5000 EUR between "cash:eur" and "capital:eur"
     When I attempt to post that transaction again
     Then the update is rejected with an error containing "posted"
 
+  @wip
   Scenario: An archived transaction cannot be updated
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And I archive the pending transaction
     When I attempt to post the archived transaction
     Then the update is rejected with an error containing "archived"
 
+  @wip
   Scenario: An edit that changes the number of entries is rejected
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And an asset account "savings:eur" in EUR
@@ -104,6 +107,7 @@ Feature: Pending transaction lifecycle
     When I attempt to post the pending transaction from a different source
     Then the update command is dead-lettered
 
+  @wip
   Scenario: An update whose create command has not run yet waits for it
     The update is returned to the queue instead of failing, and is
     processed once the create command completes.

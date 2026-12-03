@@ -6,7 +6,9 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   Commands are enqueued through `CommandApi.create_from_params/1`, which
   stores them with a `:pending` queue item and returns at once. "The
   command" is the most recently enqueued one, kept as `:command`;
-  `:commands` holds every command the scenario enqueued, in order.
+  `:commands` holds every command the scenario enqueued, in order. An
+  enqueued update transaction command is also "the update command",
+  kept as `:update_command`.
 
   Processing does what `InstanceMonitor` does on discovery: acquire the
   ledger's lease, start an `InstanceProcessor` with the grant, and wait
@@ -34,13 +36,16 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
 
   step "I enqueue an update transaction command from {string} with idempotency key {string} and update idempotency key {string} to {atom}",
        %{args: [source, idempk, update_idempk, status]} = context do
-    enqueue!(context, %{
-      "action" => "update_transaction",
-      "source" => source,
-      "source_idempk" => idempk,
-      "update_idempk" => update_idempk,
-      "payload" => %{"status" => status}
-    })
+    context =
+      enqueue!(context, %{
+        "action" => "update_transaction",
+        "source" => source,
+        "source_idempk" => idempk,
+        "update_idempk" => update_idempk,
+        "payload" => %{"status" => status}
+      })
+
+    Map.put(context, :update_command, context.command)
   end
 
   step "I enqueue an update account command from {string} for {string} with description {string}",
@@ -95,10 +100,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
     context
   end
 
-  step "a posted transaction exists", context do
+  step "a(n) {atom} transaction exists", %{args: [status]} = context do
     query =
       from(t in Transaction,
-        where: t.instance_id == ^context.instance.id and t.status == :posted
+        where: t.instance_id == ^context.instance.id and t.status == ^status
       )
 
     assert Repo.exists?(query)

@@ -23,6 +23,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
   import ExUnit.Assertions
 
   alias DoubleEntryLedger.Apis.CommandApi
+  alias DoubleEntryLedger.Command
 
   @source "cucumber"
 
@@ -60,6 +61,35 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
     update!(context, %{"status" => :archived})
   end
 
+  step "I update the pending transaction with entries:", context do
+    update!(context, %{"status" => :pending, "entries" => entries(context)})
+  end
+
+  step "I post the pending transaction with entries:", context do
+    update!(context, %{"status" => :posted, "entries" => entries(context)})
+  end
+
+  step "I attempt to post that transaction again", context do
+    attempt_update(context, %{"status" => :posted})
+  end
+
+  step "I attempt to post the archived transaction", context do
+    attempt_update(context, %{"status" => :posted})
+  end
+
+  # The worker stores the update command before it finds no create
+  # command under the other source, so the result carries the command
+  # whose queue item a later step judges.
+  step "I attempt to post the pending transaction from a different source", context do
+    params =
+      context
+      |> update_params(%{"status" => :posted})
+      |> Map.put("source", "another-source")
+
+    assert {:error, %Command{} = command} = CommandApi.process_from_params(params)
+    Map.put(context, :update_command, command)
+  end
+
   step "I attempt to update the pending transaction with entries:", context do
     attempt_update(context, %{"status" => :pending, "entries" => entries(context)})
   end
@@ -71,6 +101,11 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
   step "the transaction is rejected with an error containing {string}",
        %{args: [text]} = context do
     assert_rejected(context.transaction_result, text)
+    context
+  end
+
+  step "the update is rejected", context do
+    assert {:error, %Ecto.Changeset{}} = context.transaction_update_result
     context
   end
 
