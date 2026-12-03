@@ -1,4 +1,3 @@
-@wip
 Feature: Available balances
   The available balance is the real calculated balance: posted amount
   minus the pending amount on the opposite side of the account's normal
@@ -49,7 +48,8 @@ Feature: Available balances
       | account       | amount | currency |
       | cash:eur      | -30000 | EUR      |
       | capital:eur   | -30000 | EUR      |
-    Then the available balance of "capital:eur" is 70000
+    Then the pending balance of "capital:eur" is -30000
+    And the available balance of "capital:eur" is 70000
 
   Scenario: Posting the hold converts reserved funds into posted balance
     Given I create a pending transaction with entries:
@@ -208,7 +208,9 @@ Feature: Available balances
 
   # --- Limits on credit-normal accounts ------------------------------
   # A liability's availability falls when it is debited, so a customer
-  # deposit account cannot be drawn below zero without a limit.
+  # deposit account cannot be drawn below zero without a limit. The
+  # counter entry credits "cash:eur" (a negative amount on a debit-normal
+  # account): the withdrawn money is paid out of the bank.
 
   Scenario: With the default limit, a credit-normal account cannot go below zero
     Given a liability account "deposits:eur" in EUR with negative limit 0
