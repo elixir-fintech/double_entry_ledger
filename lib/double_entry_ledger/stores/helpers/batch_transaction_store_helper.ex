@@ -84,6 +84,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   }
 
   alias DoubleEntryLedger.Command.ErrorMap
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.Command.TransactionCommandMap
   alias DoubleEntryLedger.CommandQueue.Scheduling
 
@@ -138,6 +139,51 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
       raise Ecto.StaleEntryError,
         action: :update,
         changeset: Ecto.Changeset.change(%Account{})
+    end
+
+    :ok
+  end
+
+  @doc """
+  Inserts update idempotency keys in one round-trip.
+
+  Takes `{instance_id, key_hash}` pairs, hashed as by
+  `DoubleEntryLedger.Command.IdempotencyKey.changeset/2`. The insert skips a
+  key that already exists (`ON CONFLICT DO NOTHING`), so a conflict cannot
+  fail the statement; instead, when fewer keys are inserted than given, it
+  raises `Ecto.StaleEntryError` like the account and transaction guards of
+  `write_successes/3`. `BatchProcessor.run_batch/2` then retries, re-reads
+  the existing keys, and refuses the update whose key was taken
+  concurrently.
+
+  Returns `:ok` immediately (no SQL) when `keys == []`.
+  """
+  @spec write_idempotency_keys([{Ecto.UUID.t(), binary()}], Ecto.Repo.t()) :: :ok
+  def write_idempotency_keys([], _repo), do: :ok
+
+  def write_idempotency_keys(keys, repo) when is_list(keys) do
+    {values_sql, state} =
+      accumulate_value_rows(keys, %{params: [], idx: 0}, fn {instance_id, key_hash}, st ->
+        {placeholders, st} = push_params(st, [uuid(instance_id), key_hash])
+        {"(#{p(placeholders, 0)}::uuid, #{p(placeholders, 1)}::bytea)", st}
+      end)
+
+    sql = """
+    WITH inserted_keys AS (
+      INSERT INTO #{table("idempotency_keys")} (instance_id, key_hash)
+      VALUES #{values_sql}
+      ON CONFLICT (instance_id, key_hash) DO NOTHING
+      RETURNING key_hash
+    )
+    SELECT count(*) FROM inserted_keys
+    """
+
+    %Postgrex.Result{rows: [[inserted]]} = repo.query!(sql, Enum.reverse(state.params))
+
+    if inserted != length(keys) do
+      raise Ecto.StaleEntryError,
+        action: :insert,
+        changeset: Ecto.Changeset.change(%IdempotencyKey{})
     end
 
     :ok
@@ -860,6 +906,9 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
 
   defp reason_to_message(:create_command_not_processed),
     do: "update: original create command has not been processed yet"
+
+  defp reason_to_message(:idempotency_violation),
+    do: "update: idempotency violation: an update with this update_idempk was already handled"
 
   defp reason_to_message(:transaction_not_pending),
     do: "update: target transaction is not in :pending status"
