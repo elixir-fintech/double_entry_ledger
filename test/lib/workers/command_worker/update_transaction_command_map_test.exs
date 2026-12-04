@@ -11,9 +11,10 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
   import DoubleEntryLedger.AccountFixtures
   import DoubleEntryLedger.InstanceFixtures
 
-  alias DoubleEntryLedger.Command
+  alias DoubleEntryLedger.{Command, Transaction}
   alias DoubleEntryLedger.Command.TransactionCommandMap, as: TransactionCommandMapSchema
   alias DoubleEntryLedger.Stores.CommandStore
+  alias DoubleEntryLedger.Workers.CommandWorker
   alias DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommand
   alias DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommandMap
   alias DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMap
@@ -66,16 +67,50 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
       assert transaction.status == :posted
     end
 
-    test "return TransactionCommandMap changeset for duplicate update_idempk", ctx do
-      # successfully create command
+    test "return TransactionCommandMap changeset for a re-sent update of a posted transaction",
+         ctx do
       %{command: pending_command} = new_create_transaction_command(ctx, :pending)
-      update_command = update_transaction_command_map(ctx, pending_command, :posted)
-      UpdateTransactionCommandMap.process(update_command)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(pending_command)
+      update_map = update_transaction_command_map(ctx, pending_command, :posted)
+      {:ok, _transaction, _command} = UpdateTransactionCommandMap.process(update_map)
 
-      # process same update_command again which should fail
-      {:error, changeset} = UpdateTransactionCommandMap.process(update_command)
+      {:error, changeset} = UpdateTransactionCommandMap.process(update_map)
       assert %Changeset{data: %TransactionCommandMapSchema{}} = changeset
       assert Keyword.has_key?(changeset.errors, :key_hash)
+    end
+
+    test "a duplicate sent while the original waits for its create is refused once the original is applied",
+         ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :pending)
+      update_map = update_transaction_command_map(ctx, create_command, :posted)
+
+      {:error, %Command{id: original_id, command_queue_item: %{status: :pending}}} =
+        UpdateTransactionCommandMap.process(update_map)
+
+      assert {:error, %Command{id: duplicate_id, command_queue_item: %{status: :pending}}} =
+               UpdateTransactionCommandMap.process(update_map)
+
+      {:ok, _transaction, _command} = CommandWorker.process_command_with_id(create_command.id)
+
+      assert {:ok, %Transaction{status: :posted}, _command} =
+               CommandWorker.process_command_with_id(original_id)
+
+      assert {:error, %Command{command_queue_item: %{status: :failed}}} =
+               CommandWorker.process_command_with_id(duplicate_id)
+    end
+
+    test "a reverted update map is applied by the queue once its create is processed", ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :pending)
+      update_map = update_transaction_command_map(ctx, create_command, :posted)
+
+      {:error, %Command{id: update_id, command_queue_item: %{status: :pending}}} =
+        UpdateTransactionCommandMap.process(update_map)
+
+      {:ok, _transaction, _command} = CommandWorker.process_command_with_id(create_command.id)
+
+      assert {:ok, %Transaction{status: :posted},
+              %Command{command_queue_item: %{status: :processed}}} =
+               CommandWorker.process_command_with_id(update_id)
     end
 
     test "dead letter when create command does not exist", ctx do

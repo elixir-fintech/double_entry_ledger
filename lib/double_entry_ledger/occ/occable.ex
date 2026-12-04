@@ -84,9 +84,7 @@ defimpl DoubleEntryLedger.Occ.Occable, for: DoubleEntryLedger.Command do
     Multi.new()
     |> Multi.put(:occable_item, command)
     |> Multi.put(:instance, fn %{occable_item: %{instance_id: id}} -> id end)
-    |> Multi.insert(:idempotency, fn %{occable_item: %{instance_id: id, command_map: em}} ->
-      IdempotencyKey.changeset(id, em)
-    end)
+    |> insert_idempotency_key(command.command_map)
     |> Multi.run(
       :transaction_map,
       fn _,
@@ -102,6 +100,17 @@ defimpl DoubleEntryLedger.Occ.Occable, for: DoubleEntryLedger.Command do
         end
       end
     )
+  end
+
+  # An update takes its key in its processor's `build_transaction/4`, only once
+  # the create it depends on is settled; a key taken here would be committed
+  # with a revert to `:pending` and refuse the command's own retry.
+  defp insert_idempotency_key(multi, %{action: :update_transaction}), do: multi
+
+  defp insert_idempotency_key(multi, _command_map) do
+    Multi.insert(multi, :idempotency, fn %{occable_item: %{instance_id: id, command_map: em}} ->
+      IdempotencyKey.changeset(id, em)
+    end)
   end
 
   @doc """
@@ -159,9 +168,7 @@ defimpl DoubleEntryLedger.Occ.Occable, for: DoubleEntryLedger.Command.Transactio
     Multi.new()
     |> Multi.put(:occable_item, command_map)
     |> Multi.one(:instance, InstanceStoreHelper.build_get_id_by_address(address))
-    |> Multi.insert(:idempotency, fn %{instance: id} ->
-      IdempotencyKey.changeset(id, command_map)
-    end)
+    |> insert_idempotency_key(command_map)
     |> Multi.run(
       :transaction_map,
       fn _,
@@ -175,6 +182,17 @@ defimpl DoubleEntryLedger.Occ.Occable, for: DoubleEntryLedger.Command.Transactio
         end
       end
     )
+  end
+
+  # An update takes its key in its processor's `build_transaction/4`, only once
+  # the create it depends on is settled; a key taken here would be committed
+  # with a revert to `:pending` and refuse the command's own retry.
+  defp insert_idempotency_key(multi, %{action: :update_transaction}), do: multi
+
+  defp insert_idempotency_key(multi, command_map) do
+    Multi.insert(multi, :idempotency, fn %{instance: id} ->
+      IdempotencyKey.changeset(id, command_map)
+    end)
   end
 
   @doc """

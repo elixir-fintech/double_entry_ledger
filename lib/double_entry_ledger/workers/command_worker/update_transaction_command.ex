@@ -35,6 +35,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommand do
   alias Ecto.Multi
 
   alias DoubleEntryLedger.{Command, JournalEvent}
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.Repo.Proxy, as: Repo
 
   alias DoubleEntryLedger.Stores.{CommandStoreHelper, TransactionStoreHelper}
@@ -129,8 +130,11 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommand do
   Ecto.Multi that:
 
     1. Retrieves the original transaction created by a creation event.
-    2. Updates the transaction with the new attributes.
-    3. Marks the update event as processed.
+    2. Inserts the update's idempotency key, unless the create command is not
+       processed yet: the update then waits, and a key committed with that
+       wait would refuse its own retry.
+    3. Updates the transaction with the new attributes.
+    4. Marks the update event as processed.
 
   ## Parameters
 
@@ -143,19 +147,33 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommand do
 
     - An `Ecto.Multi` struct with named operations for transaction processing.
   """
-  def build_transaction(%Command{} = event, attr, _instance_id, repo) do
+  def build_transaction(
+        %Command{command_map: command_map, instance_id: instance_id} = event,
+        attr,
+        _instance_id,
+        repo
+      ) do
     Multi.new()
     |> CommandStoreHelper.build_get_create_transaction_command_transaction(
       :get_create_command_transaction,
       event
     )
     |> Multi.merge(fn
-      %{get_create_command_transaction: {:error, %UpdateCommandError{} = exception}} ->
+      %{
+        get_create_command_transaction:
+          {:error, %UpdateCommandError{reason: :create_command_not_processed} = exception}
+      } ->
         Multi.put(Multi.new(), :get_create_transaction_event_error, exception)
 
+      %{get_create_command_transaction: {:error, %UpdateCommandError{} = exception}} ->
+        Multi.new()
+        |> Multi.insert(:idempotency, IdempotencyKey.changeset(instance_id, command_map))
+        |> Multi.put(:get_create_transaction_event_error, exception)
+
       %{get_create_command_transaction: create_transaction} ->
-        TransactionStoreHelper.build_update(
-          Multi.new(),
+        Multi.new()
+        |> Multi.insert(:idempotency, IdempotencyKey.changeset(instance_id, command_map))
+        |> TransactionStoreHelper.build_update(
           :transaction,
           create_transaction,
           attr,

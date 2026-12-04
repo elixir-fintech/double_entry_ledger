@@ -107,7 +107,6 @@ Feature: Pending transaction lifecycle
     When I attempt to post the pending transaction from a different source
     Then the update command is dead-lettered
 
-  @wip
   Scenario: An update whose create command has not run yet waits for it
     The update is returned to the queue instead of failing, and is
     processed once the create command completes.

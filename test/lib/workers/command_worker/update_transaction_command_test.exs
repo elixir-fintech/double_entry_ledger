@@ -12,8 +12,9 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
   import DoubleEntryLedger.InstanceFixtures
   import DoubleEntryLedger.LeaseFixtures
 
-  alias DoubleEntryLedger.{Command, PendingTransactionLookup, Repo}
+  alias DoubleEntryLedger.{Command, PendingTransactionLookup, Repo, Transaction}
   alias DoubleEntryLedger.Command.TransactionData
+  alias DoubleEntryLedger.Workers.CommandWorker
 
   alias DoubleEntryLedger.Workers.CommandWorker.{
     CreateTransactionCommand,
@@ -223,6 +224,23 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
 
       assert error.message ==
                "create Command (id: #{e_id}, status: pending) not yet processed for Update Command (id: #{command.id})"
+    end
+
+    test "a reverted update is applied once its create is processed", %{instance: inst} = ctx do
+      %{command: %{command_map: %{source: s, source_idempk: s_id}} = create_command} =
+        new_create_transaction_command(ctx, :pending)
+
+      {:ok, update_command} = new_update_transaction_command(s, s_id, inst.address, :posted)
+
+      assert {:error, %Command{command_queue_item: %{status: :pending}}} =
+               CommandWorker.process_command_with_id(update_command.id)
+
+      assert {:ok, _transaction, _command} =
+               CommandWorker.process_command_with_id(create_command.id)
+
+      assert {:ok, %Transaction{status: :posted},
+              %Command{command_queue_item: %{status: :processed}}} =
+               CommandWorker.process_command_with_id(update_command.id)
     end
 
     test "back to pending when create command failed", %{instance: inst} = ctx do
