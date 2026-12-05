@@ -363,11 +363,24 @@ defmodule DoubleEntryLedger.Transaction do
   @spec match_on_account_id([Entry.t()], [map()], Types.trx_types()) :: [Ecto.Changeset.t()]
   defp match_on_account_id(entries, new_entries, transition) do
     Enum.map(entries, fn entry ->
-      new_entry =
-        Enum.find(new_entries, fn new_entry -> new_entry.account_id == entry.account_id end)
-
-      Entry.update_changeset(entry, Map.put_new(new_entry, :id, entry.id), transition)
+      new_entries
+      |> Enum.find(fn new_entry -> new_entry.account_id == entry.account_id end)
+      |> update_matched_entry(entry, transition)
     end)
+  end
+
+  # No new entry is on this entry's account: the update moved the entry to
+  # another account, which an update may not do. Keep the entry unchanged
+  # and reject it.
+  @spec update_matched_entry(map() | nil, Entry.t(), Types.trx_types()) :: Ecto.Changeset.t()
+  defp update_matched_entry(nil, entry, transition) do
+    entry
+    |> Entry.update_changeset(%{}, transition)
+    |> add_error(:account_id, "cannot change the account of an entry")
+  end
+
+  defp update_matched_entry(new_entry, entry, transition) do
+    Entry.update_changeset(entry, Map.put_new(new_entry, :id, entry.id), transition)
   end
 
   @spec update_posted_at(Ecto.Changeset.t()) :: Ecto.Changeset.t()

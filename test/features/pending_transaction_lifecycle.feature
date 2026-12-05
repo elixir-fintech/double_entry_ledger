@@ -41,7 +41,6 @@ Feature: Pending transaction lifecycle
     And the pending balance of "cash:eur" is 20000
 
 
-  @wip
   Scenario: An edit that changes the accounts of a hold is rejected
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And an asset account "savings:eur" in EUR
