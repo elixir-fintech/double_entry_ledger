@@ -800,9 +800,9 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   # Dependency waits and ordinary failures use Scheduling as the source of
   # truth for retry limits. Same-batch ordering waits remain pending because
   # their prerequisite is committed by this batch. Terminal dependency
-  # failures and unmappable payloads are dead-lettered immediately. Other
-  # failures use the legacy `Scheduling.build_schedule_retry_with_reason/3`
-  # as the source of truth.
+  # failures, idempotency violations and unmappable payloads are
+  # dead-lettered immediately. Other failures use the legacy
+  # `Scheduling.build_schedule_retry_with_reason/3` as the source of truth.
   #
   # The legacy helper produces:
   #   * `schedule_retry_changeset` (status = `:failed`, retry_delay_seconds
@@ -824,13 +824,23 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   defp compute_failure_outcome(%{reason: reason} = failure)
        when reason == :create_command_not_processed or
               (is_tuple(reason) and
-                 elem(reason, 0) in [:create_pending_in_batch, :duplicate_update_in_batch]) do
+                 elem(reason, 0) in [
+                   :create_pending_in_batch,
+                   :duplicate_update_in_batch,
+                   :duplicate_in_batch
+                 ]) do
     dependency_wait_outcome(Map.get(failure, :next_retry_after))
   end
 
   defp compute_failure_outcome(%{reason: reason})
        when reason in [:create_command_not_found, :create_command_in_dead_letter],
        do: {:dead_letter, nil, nil}
+
+  # A key conflict only happens against a committed key, and keys are never
+  # deleted: a retry would be refused again. Dead-letter it at once, as on
+  # the single-command path.
+  defp compute_failure_outcome(%{reason: :idempotency_violation}),
+    do: {:dead_letter, nil, nil}
 
   # A payload the transformer cannot map never becomes mappable on retry: it
   # is dead-lettered at once, as on the single-command path. A create with no
@@ -909,6 +919,10 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   defp reason_to_message({:duplicate_update_in_batch, first_command_id}),
     do:
       "batch: another update (#{first_command_id}) on the same target transaction is in the same batch — retry after it commits"
+
+  defp reason_to_message({:duplicate_in_batch, first_command_id}),
+    do:
+      "batch: an earlier command (#{first_command_id}) with this idempotency key is in the same batch — retry after it commits"
 
   defp reason_to_message(:create_command_not_found),
     do: "update: original create command not found"

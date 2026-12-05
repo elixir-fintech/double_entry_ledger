@@ -342,7 +342,7 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
       {:error, %{command_queue_item: %{status: :dead_letter}}} =
         UpdateTransactionCommand.process(first)
 
-      assert {:error, %Command{command_queue_item: %{status: :failed}}} =
+      assert {:error, %Command{command_queue_item: %{status: :dead_letter}}} =
                UpdateTransactionCommand.process(replay)
     end
 

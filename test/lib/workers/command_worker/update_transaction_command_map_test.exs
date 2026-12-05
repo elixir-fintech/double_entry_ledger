@@ -95,7 +95,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
       assert {:ok, %Transaction{status: :posted}, _command} =
                CommandWorker.process_command_with_id(original_id)
 
-      assert {:error, %Command{command_queue_item: %{status: :failed}}} =
+      assert {:error, %Command{command_queue_item: %{status: :dead_letter}}} =
                CommandWorker.process_command_with_id(duplicate_id)
     end
 

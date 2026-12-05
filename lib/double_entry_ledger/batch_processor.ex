@@ -49,21 +49,29 @@ defmodule DoubleEntryLedger.BatchProcessor do
   per attempt and takes the keys of what it applies in the same database
   transaction as the rest of the write.
 
+  A command refused because its key already exists is dead-lettered with
+  `:idempotency_violation`, as on the single-command path: keys are never
+  deleted, so a retry would be refused again. A command that repeats the key
+  of an earlier command in the same batch cannot be refused yet, since the
+  earlier command's key is not committed and it may still fail: it waits as
+  `{:duplicate_in_batch, first_command_id}` (queue status `:pending`) and is
+  refused or applied on its retry, after this batch commits.
+
   Creates follow the single-command path, which takes a create's key with
   the transaction (see `DoubleEntryLedger.Occ.Occable.build_multi/1`): a
-  create whose key already exists is refused with `:idempotency_violation`,
-  and so is every create after the first with the same `(instance_id,
-  source, source_idempk)` in one batch, since they share one key. An
-  applied create takes its key; a create that fails takes none.
+  create whose key already exists is refused, and every create after the
+  first with the same `(instance_id, source, source_idempk)` in one batch
+  waits, since they share one key. An applied create takes its key; a create
+  that fails takes none.
 
   A payload the transformer cannot map never becomes mappable on retry, so,
   as on the single-command path, an unmappable create or update is
   dead-lettered at once with reason `{:transformer_error, _}` and takes its
   key with the dead letter: a re-send is refused, and a corrected command is
-  sent with a fresh key. An unmappable command whose key exists, or that
-  follows an earlier command with its key in the batch, is refused with
-  `:idempotency_violation`; a mapped command that follows an unmappable one
-  with its key is refused the same way. A create with no entries
+  sent with a fresh key. An unmappable command whose key exists is refused;
+  one that follows an earlier command with its key in the batch waits, and
+  so does a mapped command that follows an unmappable one with its key. A
+  create with no entries
   (`{:transformer_error, :no_entries_provided}`) is a validation failure on
   the single-command path, so it is retried and takes no key.
 
@@ -385,14 +393,15 @@ defmodule DoubleEntryLedger.BatchProcessor do
       dead-lettered at once; an unmappable command takes its key unless it is
       refused as a replay. A create with no entries
       (`{:transformer_error, :no_entries_provided}`) is retried instead.
-    * A `:create_transaction` whose idempotency key already exists, or that
-      repeats the `source` and `source_idempk` of an earlier create in the
-      same batch, becomes a failure with reason `:idempotency_violation`
-      (queue status `:failed`, as on the single-command path).
+    * A `:create_transaction` whose idempotency key already exists becomes a
+      failure with reason `:idempotency_violation` and is dead-lettered, as
+      on the single-command path. One that repeats the `source` and
+      `source_idempk` of an earlier create in the same batch waits with
+      `{:duplicate_in_batch, first_command_id}` (queue status `:pending`).
     * An `:update_transaction` whose create is settled and whose idempotency
       key already exists becomes a failure with reason
-      `:idempotency_violation` (queue status `:failed`, as on the
-      single-command path).
+      `:idempotency_violation` and is dead-lettered, as on the
+      single-command path.
     * Applied creates and updates, and updates dead-lettered for a missing
       or dead-lettered create, take their key in the same database
       transaction as the rest of the write.
@@ -1144,9 +1153,11 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
   # Unmappable commands settle as if the batch ran one command after another
   # in claim order on the single-command path, which commits an unmappable
-  # command's key with its dead letter. One whose key exists is a replay. Of
-  # the commands left on one key (mapped or not), only the first in claim
-  # order is kept: a later one replays it. A kept unmappable command keeps its
+  # command's key with its dead letter. One whose key exists is a replay and
+  # is refused. Of the commands left on one key (mapped or not), only the
+  # first in claim order is kept: a later one waits with
+  # `{:duplicate_in_batch, first_command_id}`, since the first's key is not
+  # committed yet. A kept unmappable command keeps its
   # `{:transformer_error, _}` failure, which dead-letters it and takes its key
   # in the write. Runs after `refuse_replayed_creates/2`, so no mapped create
   # left in `command_inputs` has an existing key; a mapped update's existing
@@ -1174,16 +1185,17 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
     first? = fn cmd -> Map.fetch!(first_by_key, idempotency_key(cmd)) == cmd.id end
 
-    {kept, refused_inputs} = Enum.split_with(command_inputs, &first?.(&1.command))
-    {dead_lettered, refused_unmappable} = Enum.split_with(fresh, &first?.(&1.command))
+    {kept, waiting_inputs} = Enum.split_with(command_inputs, &first?.(&1.command))
+    {dead_lettered, waiting_unmappable} = Enum.split_with(fresh, &first?.(&1.command))
 
-    refusals =
-      Enum.map(
-        replayed ++ refused_unmappable ++ refused_inputs,
-        &failure(&1.command, :idempotency_violation)
-      )
+    refusals = Enum.map(replayed, &failure(&1.command, :idempotency_violation))
 
-    {kept, dead_lettered ++ refusals}
+    waits =
+      Enum.map(waiting_unmappable ++ waiting_inputs, fn %{command: cmd} ->
+        failure(cmd, {:duplicate_in_batch, Map.fetch!(first_by_key, idempotency_key(cmd))})
+      end)
+
+    {kept, dead_lettered ++ refusals ++ waits}
   end
 
   # The keys this write takes: every applied create and update, every
@@ -1306,16 +1318,17 @@ defmodule DoubleEntryLedger.BatchProcessor do
   #   * create + 1+ updates → keep the first create, fail every update with
   #     `{:create_pending_in_batch, create_command_id}` (update can't see
   #     the still-uncommitted create's transaction yet) and every later
-  #     create with `:idempotency_violation`.
+  #     create with `{:duplicate_in_batch, first_command_id}`.
   #   * 2+ updates, no create → keep the first update, fail the rest with
   #     `{:duplicate_update_in_batch, first_command_id}` (avoid
   #     double-reversal on the same target transaction).
   #   * 2+ creates, no update → keep the first create, fail the rest with
-  #     `:idempotency_violation`. Creates on one triple share one
-  #     idempotency key, so every later one is a replay of the first —
-  #     the reason and queue status (`:failed`) a replay gets in a later
-  #     batch or on the single-command path. Nothing at write time would
-  #     catch them: posted creates write no lookup row.
+  #     `{:duplicate_in_batch, first_command_id}`. Creates on one triple
+  #     share one idempotency key, so every later one replays the first;
+  #     it waits rather than being refused, since the first may still fail
+  #     and take no key. Its retry, after this batch commits, is refused by
+  #     the first's key or applied. Nothing at write time would catch them:
+  #     posted creates write no lookup row.
   #
   # Idempotent across retries (operates only on static command_input
   # triples). Returns `{kept_inputs_in_original_order, failures}`.
@@ -1396,9 +1409,10 @@ defmodule DoubleEntryLedger.BatchProcessor do
     {MapSet.put(keep_set, first_create.command.id), replayed_create_failures(creates) ++ fails}
   end
 
-  # Every create after the first in a same-triple group replays its key.
-  defp replayed_create_failures([_first | replays]) do
-    Enum.map(replays, &failure(&1.command, :idempotency_violation))
+  # Every create after the first in a same-triple group replays its key and
+  # waits for the first to commit.
+  defp replayed_create_failures([first | replays]) do
+    Enum.map(replays, &failure(&1.command, {:duplicate_in_batch, first.command.id}))
   end
 
   defp failure(%Command{} = cmd, reason), do: %{command: cmd, reason: reason}

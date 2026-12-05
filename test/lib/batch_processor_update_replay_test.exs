@@ -115,7 +115,7 @@ defmodule DoubleEntryLedger.BatchProcessorUpdateReplayTest do
   describe "batch update idempotency keys" do
     setup [:create_instance, :create_accounts]
 
-    test "a refused replay fails with :idempotency_violation and its queue item is :failed",
+    test "a refused replay fails with :idempotency_violation and is dead-lettered",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       create = insert_command(inst, :create_transaction, nil, 100, a1, a2)
       {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
@@ -129,7 +129,7 @@ defmodule DoubleEntryLedger.BatchProcessorUpdateReplayTest do
       assert failure.reason == :idempotency_violation
 
       queue_item = Repo.get!(CommandQueueItem, replay_a.command_queue_item.id)
-      assert queue_item.status == :failed
+      assert queue_item.status == :dead_letter
     end
 
     test "an applied update takes its key",

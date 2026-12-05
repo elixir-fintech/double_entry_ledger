@@ -34,7 +34,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
     end
@@ -49,6 +49,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
 
       assert replay_id == replay.id
+      assert queue_status(replay) == :dead_letter
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
     end
@@ -64,7 +65,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
     end
@@ -80,11 +81,35 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
 
       assert replay_id == replay.id
+      assert queue_status(replay) == :dead_letter
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
     end
 
-    test "same batch: the second of two identical creates is refused",
+    # A later copy in the same batch cannot be refused yet: the first copy's
+    # key is not committed, and the first copy may still fail. It waits and
+    # is refused (or applied) on its retry, once this batch has committed.
+    test "same batch: a create behind a first copy that fails the fold is applied on its retry",
+         %{instance: inst, accounts: [a1, a2, a3, a4]} do
+      overdraft = insert_overdraft(inst, a3, a4)
+      create = insert_create(inst, :posted, a1, a2)
+
+      assert {:ok, %{successes: [], failures: failures}} =
+               BatchProcessor.run_batch([overdraft, create])
+
+      by_id = Map.new(failures, &{&1.command_id, &1.reason})
+      assert {:balance_change_error, :available, _} = by_id[overdraft.id]
+      assert by_id[create.id] == {:duplicate_in_batch, overdraft.id}
+      assert queue_status(create) == :pending
+
+      assert {:ok, %{successes: [success], failures: []}} =
+               BatchProcessor.run_batch([reload(create)])
+
+      assert success.command_id == create.id
+      assert Repo.get!(Account, a1.id).posted.amount == 100
+    end
+
+    test "same batch: the second of two identical creates waits for the first",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       first = insert_create(inst, :posted, a1, a2)
       second = insert_create(inst, :posted, a1, a2)
@@ -94,8 +119,8 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert success.command_id == first.id
       assert failure.command_id == second.id
-      assert failure.reason == :idempotency_violation
-      assert queue_status(second) == :failed
+      assert failure.reason == {:duplicate_in_batch, first.id}
+      assert queue_status(second) == :pending
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
     end
@@ -120,7 +145,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert Repo.aggregate(Transaction, :count) == 1
       assert Repo.get!(Account, a1.id).posted.amount == 100
       assert Repo.get!(Account, a1.id).pending.amount == 0
@@ -197,7 +222,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert key_count(replay) == 1
     end
 
@@ -211,7 +236,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
     end
 
     test "batch -> single: a re-sent unmappable create is refused",
@@ -223,7 +248,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
       assert replay_id == replay.id
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
     end
 
     # Control: no batch on either side.
@@ -236,11 +261,11 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert {:error, %Command{}} = CommandWorker.process_command_with_id(replay.id)
       assert queue_status(first) == :dead_letter
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert key_count(replay) == 1
     end
 
-    test "same batch: the second of two unmappable creates is refused",
+    test "same batch: the second of two unmappable creates waits for the first",
          %{instance: inst} do
       first = insert_unmappable(inst)
       second = insert_unmappable(inst)
@@ -250,16 +275,16 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       by_id = Map.new(failures, &{&1.command_id, &1.reason})
       assert {:transformer_error, _} = by_id[first.id]
-      assert by_id[second.id] == :idempotency_violation
+      assert by_id[second.id] == {:duplicate_in_batch, first.id}
       assert queue_status(first) == :dead_letter
-      assert queue_status(second) == :failed
+      assert queue_status(second) == :pending
       assert key_count(first) == 1
     end
 
     # Copies only differ in mappability when their payloads differ; the
     # unmappable copy must still be refused by the first copy's key in the
     # batch, not collide with it at write time.
-    test "same batch: an unmappable create after a mappable copy is refused",
+    test "same batch: an unmappable create after a mappable copy waits for it",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       mappable = insert_create(inst, :posted, a1, a2)
       unmappable = insert_unmappable(inst)
@@ -269,13 +294,13 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert success.command_id == mappable.id
       assert failure.command_id == unmappable.id
-      assert failure.reason == :idempotency_violation
-      assert queue_status(unmappable) == :failed
+      assert failure.reason == {:duplicate_in_batch, mappable.id}
+      assert queue_status(unmappable) == :pending
       assert Repo.aggregate(Transaction, :count) == 1
       assert key_count(mappable) == 1
     end
 
-    test "same batch: a mappable create after an unmappable copy is refused",
+    test "same batch: a mappable create after an unmappable copy waits for it",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       unmappable = insert_unmappable(inst)
       mappable = insert_create(inst, :posted, a1, a2)
@@ -285,9 +310,9 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       by_id = Map.new(failures, &{&1.command_id, &1.reason})
       assert {:transformer_error, _} = by_id[unmappable.id]
-      assert by_id[mappable.id] == :idempotency_violation
+      assert by_id[mappable.id] == {:duplicate_in_batch, unmappable.id}
       assert queue_status(unmappable) == :dead_letter
-      assert queue_status(mappable) == :failed
+      assert queue_status(mappable) == :pending
       assert Repo.aggregate(Transaction, :count) == 0
       assert key_count(unmappable) == 1
     end
@@ -329,7 +354,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
       assert key_count(replay) == 1
     end
 
@@ -346,7 +371,7 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
       assert failure.command_id == replay.id
       assert failure.reason == :idempotency_violation
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
     end
 
     test "batch -> single: a re-sent unmappable update is refused",
@@ -361,10 +386,10 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
       assert replay_id == replay.id
-      assert queue_status(replay) == :failed
+      assert queue_status(replay) == :dead_letter
     end
 
-    test "same batch: the second of two unmappable updates is refused",
+    test "same batch: the second of two unmappable updates waits for the first",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       create = insert_create(inst, :pending, a1, a2)
       {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
@@ -377,13 +402,13 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       by_id = Map.new(failures, &{&1.command_id, &1.reason})
       assert {:transformer_error, _} = by_id[first.id]
-      assert by_id[second.id] == :idempotency_violation
+      assert by_id[second.id] == {:duplicate_in_batch, first.id}
       assert queue_status(first) == :dead_letter
-      assert queue_status(second) == :failed
+      assert queue_status(second) == :pending
       assert key_count(first) == 1
     end
 
-    test "same batch: an unmappable update after a mappable copy is refused",
+    test "same batch: an unmappable update after a mappable copy waits for it",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       create = insert_create(inst, :pending, a1, a2)
       {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
@@ -396,13 +421,13 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert success.command_id == mappable.id
       assert failure.command_id == unmappable.id
-      assert failure.reason == :idempotency_violation
-      assert queue_status(unmappable) == :failed
+      assert failure.reason == {:duplicate_in_batch, mappable.id}
+      assert queue_status(unmappable) == :pending
       assert Repo.get!(Account, a1.id).posted.amount == 100
       assert key_count(mappable) == 1
     end
 
-    test "same batch: a mappable update after an unmappable copy is refused",
+    test "same batch: a mappable update after an unmappable copy waits for it",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       create = insert_create(inst, :pending, a1, a2)
       {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
@@ -415,9 +440,9 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       by_id = Map.new(failures, &{&1.command_id, &1.reason})
       assert {:transformer_error, _} = by_id[unmappable.id]
-      assert by_id[mappable.id] == :idempotency_violation
+      assert by_id[mappable.id] == {:duplicate_in_batch, unmappable.id}
       assert queue_status(unmappable) == :dead_letter
-      assert queue_status(mappable) == :failed
+      assert queue_status(mappable) == :pending
       assert Repo.get!(Account, a1.id).posted.amount == 0
       assert key_count(unmappable) == 1
     end
@@ -480,6 +505,12 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       ),
       :count
     )
+  end
+
+  defp reload(command) do
+    Command
+    |> Repo.get!(command.id)
+    |> Repo.preload(:command_queue_item)
   end
 
   defp queue_status(command) do
