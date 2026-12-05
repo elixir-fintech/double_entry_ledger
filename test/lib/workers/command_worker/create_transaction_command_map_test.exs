@@ -184,4 +184,47 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommandMapTes
       assert is_nil(Repo.get_by(PendingTransactionLookup, command_id: id))
     end
   end
+
+  # Entry errors reach the caller on the payload entry at the same position,
+  # so the transaction's entries must follow the payload's order, not the
+  # order the accounts load in.
+  describe "process/2 entry errors on the payload" do
+    setup [:create_instance, :create_accounts]
+
+    # Every fixture account has a negative limit of 0. a1 is funded with 100;
+    # paying 150 from it to a3 takes only a1 below zero.
+    test "an error lands on the payload entry that caused it",
+         %{accounts: [a1, a2, a3, _]} = ctx do
+      {:ok, _transaction, _command} =
+        CreateTransactionCommandMap.process(create_map(ctx, "fund-1", [{a1, 100}, {a2, 100}]))
+
+      assert {:error, %Changeset{} = changeset} =
+               CreateTransactionCommandMap.process(
+                 create_map(ctx, "pay-1", [{a3, 150}, {a1, -150}])
+               )
+
+      errors = Changeset.traverse_errors(changeset, fn {message, _opts} -> message end)
+
+      assert %{payload: %{entries: [a3_errors, a1_errors]}} = errors
+      assert a3_errors == %{}
+      assert "amount can't be negative" in a1_errors.amount
+    end
+  end
+
+  # A posted create with `{account, amount}` entries in the given order.
+  defp create_map(%{instance: %{address: address}}, source_idempk, entries) do
+    %TransactionCommandMap{
+      action: :create_transaction,
+      instance_address: address,
+      source: "entry-errors",
+      source_idempk: source_idempk,
+      payload: %TransactionData{
+        status: :posted,
+        entries:
+          Enum.map(entries, fn {account, amount} ->
+            %{account_address: account.address, amount: amount, currency: "EUR"}
+          end)
+      }
+    }
+  end
 end

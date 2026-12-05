@@ -217,6 +217,87 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
     end
   end
 
+  # Entry errors reach the caller on the payload entry at the same position:
+  # the transaction's entry changesets must follow the payload's order, not
+  # the order the stored entries load in.
+  describe "process/2 entry errors on the payload" do
+    setup [:create_instance, :create_accounts]
+
+    # Every fixture account has a negative limit of 0. a1 is funded with 100,
+    # then holds 50 for a3; raising the hold to 150 takes only a1 below zero,
+    # and the transaction stays balanced, so only a1's entry has an error.
+    test "an error on a reordered entry lands on that payload entry",
+         %{accounts: [a1, a2, a3, _]} = ctx do
+      {:ok, _transaction, _command} =
+        CreateTransactionCommandMap.process(
+          transaction_map(ctx, :create_transaction, "fund-1", :posted, [{a1, 100}, {a2, 100}])
+        )
+
+      {:ok, _transaction, _command} =
+        CreateTransactionCommandMap.process(
+          transaction_map(ctx, :create_transaction, "tx-1", :pending, [{a1, -50}, {a3, 50}])
+        )
+
+      assert {:error, %Changeset{} = changeset} =
+               UpdateTransactionCommandMap.process(
+                 transaction_map(ctx, :update_transaction, "tx-1", :pending, [
+                   {a3, 150},
+                   {a1, -150}
+                 ])
+               )
+
+      assert %{payload: %{entries: [a3_errors, a1_errors]}} = error_messages(changeset)
+      assert a3_errors == %{}
+      assert "amount can't be negative" in a1_errors.amount
+    end
+
+    test "a moved entry's error lands on the moved payload entry",
+         %{accounts: [a1, a2, a3, _]} = ctx do
+      {:ok, _transaction, _command} =
+        CreateTransactionCommandMap.process(
+          transaction_map(ctx, :create_transaction, "tx-1", :pending, [{a1, 100}, {a2, 100}])
+        )
+
+      assert {:error, %Changeset{} = changeset} =
+               UpdateTransactionCommandMap.process(
+                 transaction_map(ctx, :update_transaction, "tx-1", :pending, [
+                   {a2, 100},
+                   {a3, 100}
+                 ])
+               )
+
+      assert %{payload: %{entries: [a2_errors, a3_errors]}} = error_messages(changeset)
+      assert a2_errors == %{}
+      assert a3_errors == %{account_id: ["cannot change the account of an entry"]}
+    end
+  end
+
+  # A create or update of transaction `source_idempk`, with `{account,
+  # amount}` entries in the given order.
+  defp transaction_map(%{instance: %{address: address}}, action, source_idempk, status, entries) do
+    %TransactionCommandMapSchema{
+      action: action,
+      instance_address: address,
+      source: "entry-errors",
+      source_idempk: source_idempk,
+      update_idempk: update_idempk(action),
+      payload: %DoubleEntryLedger.Command.TransactionData{
+        status: status,
+        entries:
+          Enum.map(entries, fn {account, amount} ->
+            %{account_address: account.address, amount: amount, currency: "EUR"}
+          end)
+      }
+    }
+  end
+
+  defp update_idempk(:create_transaction), do: nil
+  defp update_idempk(:update_transaction), do: "edit-1"
+
+  defp error_messages(changeset) do
+    Changeset.traverse_errors(changeset, fn {message, _opts} -> message end)
+  end
+
   # Entries naming accounts that do not exist, so
   # `TransactionCommandTransformer.transaction_data_to_transaction_map/2` returns
   # `{:error, :no_accounts_found}` and the module's transaction-map error handler runs.
