@@ -1145,11 +1145,21 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
   # One SELECT for the idempotency keys of the given commands' inputs or
   # failures. Returns the `{instance_id, key_hash}` pairs that already exist.
+  # `MapSet.new/1` is called once: building the empty set in a separate
+  # clause gives dialyzer two MapSet representations that break the opaque
+  # contract.
   @spec load_existing_keys([command_input() | failure_record()], Ecto.Repo.t()) ::
           MapSet.t({Ecto.UUID.t(), binary()})
-  defp load_existing_keys([], _repo), do: MapSet.new()
-
   defp load_existing_keys(command_inputs, repo) do
+    command_inputs |> select_existing_keys(repo) |> MapSet.new()
+  end
+
+  # No commands, no query.
+  @spec select_existing_keys([command_input() | failure_record()], Ecto.Repo.t()) ::
+          [{Ecto.UUID.t(), binary()}]
+  defp select_existing_keys([], _repo), do: []
+
+  defp select_existing_keys(command_inputs, repo) do
     keys = Enum.map(command_inputs, &idempotency_key(&1.command))
     instance_ids = keys |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
     key_hashes = Enum.map(keys, &elem(&1, 1))
@@ -1161,7 +1171,6 @@ defmodule DoubleEntryLedger.BatchProcessor do
         select: {k.instance_id, k.key_hash}
       )
     )
-    |> MapSet.new()
   end
 
   # A create whose key already exists was applied by an earlier batch or
