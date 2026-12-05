@@ -172,13 +172,46 @@ defmodule DoubleEntryLedger.BatchProcessor do
         }
 
   @typedoc """
-  Reason payload for a failed command. Field/message pairs preserve
-  the surface from `Account.compute_balance_changes/3` and friends.
+  Reason a command fails in the fold. Field/message pairs preserve the
+  surface from `Account.compute_balance_changes/3` and friends.
   """
-  @type failure_reason ::
+  @type fold_failure_reason ::
           {:unbalanced}
           | {:account_not_found, Ecto.UUID.t()}
           | {:balance_change_error, atom(), String.t()}
+
+  @typedoc """
+  Reason payload for a failed command: a fold failure, or a refusal or wait
+  decided before the fold.
+
+    * Extraction: `{:unsupported_action, action}`, `{:transformer_error, reason}`.
+    * Same-batch dependencies, which wait for the named command:
+      `{:create_pending_in_batch, id}`, `{:duplicate_update_in_batch, id}`,
+      `{:duplicate_in_batch, id}`.
+    * Idempotency key: `:idempotency_violation`.
+    * Update enrichment: `:create_command_not_processed` (waits),
+      `:create_command_not_found`, `:create_command_in_dead_letter`,
+      `:transaction_not_pending`, `:entry_count_mismatch`,
+      `:entry_account_mismatch`, `:entry_type_changed`.
+
+  `DoubleEntryLedger.Stores.BatchTransactionStoreHelper` maps each reason to
+  the command's queue status.
+  """
+  @type failure_reason ::
+          fold_failure_reason()
+          | {:unsupported_action, atom()}
+          | {:transformer_error, atom()}
+          | {:create_pending_in_batch, Ecto.UUID.t()}
+          | {:duplicate_update_in_batch, Ecto.UUID.t()}
+          | {:duplicate_in_batch, Ecto.UUID.t()}
+          | :idempotency_violation
+          | :create_command_not_processed
+          | :create_command_not_found
+          | :create_command_in_dead_letter
+          | :transaction_not_pending
+          | :entry_count_mismatch
+          | :entry_account_mismatch
+          | :entry_type_changed
 
   @type failure_record :: %{
           required(:command) => Command.t(),
@@ -260,7 +293,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec try_apply_command(map(), command_input()) ::
-          {:ok, map(), success_record()} | {:error, failure_reason()}
+          {:ok, map(), success_record()} | {:error, fold_failure_reason()}
   defp try_apply_command(
          accounts,
          %{action: :update_transaction, transition: transition, entries: entries} = input
@@ -294,7 +327,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end
   end
 
-  @spec assert_balanced([entry()]) :: :ok | {:error, failure_reason()}
+  @spec assert_balanced([entry()]) :: :ok | {:error, fold_failure_reason()}
   defp assert_balanced(entries) do
     case Transaction.assert_balanced(entries) do
       :ok -> :ok
@@ -303,7 +336,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec apply_entries(map(), [entry()], DoubleEntryLedger.Types.trx_types()) ::
-          {:ok, map(), [entry_with_snapshot()]} | {:error, failure_reason()}
+          {:ok, map(), [entry_with_snapshot()]} | {:error, fold_failure_reason()}
   defp apply_entries(accounts, entries, trx) do
     # Reduce_while over entries. Each successful entry advances a *local*
     # accounts copy; if any entry fails, the entire command rolls back —
@@ -322,7 +355,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec apply_entry(map(), entry(), DoubleEntryLedger.Types.trx_types()) ::
-          {:ok, Account.t()} | {:error, failure_reason()}
+          {:ok, Account.t()} | {:error, fold_failure_reason()}
   defp apply_entry(accounts, entry, trx) do
     case Map.fetch(accounts, entry.account_id) do
       {:ok, account} -> apply_balance_change(account, entry, trx)
