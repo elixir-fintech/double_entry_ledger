@@ -44,6 +44,8 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommand do
   alias DoubleEntryLedger.Workers.CommandWorker.UpdateCommandError
   import DoubleEntryLedger.CommandQueue.Scheduling
 
+  alias DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHandler
+
   import DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHandler,
     only: [default_response_handler: 2]
 
@@ -51,21 +53,32 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommand do
   @doc """
   Handles errors that occur when converting event data to a transaction map.
 
-  Delegates to `DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHandler.handle_transaction_map_error/3`.
+  Inserts the update's idempotency key, then dead-letters the command through
+  `DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHandler.handle_transaction_map_error/3`.
+  The key refuses a re-send of the same unmappable update; a corrected update
+  is sent with a fresh `update_idempk`.
 
   ## Parameters
 
-    - `command_map`: The event being processed.
+    - `command`: The command being processed.
     - `error`: The error encountered during transaction map conversion.
     - `repo`: The Ecto repository.
 
   ## Returns
 
-    - An `Ecto.Multi` that updates the event with error information.
+    - An `Ecto.Multi` that inserts the key and updates the command with error information.
   """
-  defdelegate handle_transaction_map_error(command_map, error, repo),
-    to: DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHandler,
-    as: :handle_transaction_map_error
+  def handle_transaction_map_error(
+        %Command{instance_id: instance_id, command_map: command_map} = command,
+        error,
+        repo
+      ) do
+    Multi.new()
+    |> Multi.insert(:idempotency, IdempotencyKey.changeset(instance_id, command_map))
+    |> Multi.append(
+      TransactionCommandResponseHandler.handle_transaction_map_error(command, error, repo)
+    )
+  end
 
   @impl true
   @doc """

@@ -149,18 +149,6 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       assert key_count(overdraft) == 0
     end
 
-    # Unlike the single-command path, which dead-letters an unmappable
-    # create and commits its key: the batch retries it, so it takes none.
-    test "a create with an unmappable payload takes no key",
-         %{instance: inst} do
-      unmappable = insert_unmappable(inst)
-
-      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([unmappable])
-      assert {:transformer_error, _} = failure.reason
-      assert queue_status(unmappable) == :failed
-      assert key_count(unmappable) == 0
-    end
-
     test "a refused replay leaves the one key and the one transaction",
          %{instance: inst, accounts: [a1, a2, _, _]} do
       create = insert_create(inst, :posted, a1, a2)
@@ -171,6 +159,267 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
 
       assert key_count(replay) == 1
       assert Repo.aggregate(Transaction, :count) == 1
+    end
+  end
+
+  # A payload the transformer cannot map (here: entries on accounts that do
+  # not exist) never becomes mappable on retry. The single-command path
+  # dead-letters it at once and commits its key with the dead letter, so a
+  # re-send is refused; a corrected command is sent with a fresh key.
+  describe "unmappable commands" do
+    setup [:create_instance, :create_accounts]
+
+    test "an unmappable create in a batch is dead-lettered at once",
+         %{instance: inst} do
+      unmappable = insert_unmappable(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([unmappable])
+      assert {:transformer_error, _} = failure.reason
+      assert queue_status(unmappable) == :dead_letter
+    end
+
+    test "an unmappable create in a batch takes its key",
+         %{instance: inst} do
+      unmappable = insert_unmappable(inst)
+
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([unmappable])
+
+      assert key_count(unmappable) == 1
+    end
+
+    test "batch -> batch: a re-sent unmappable create is refused",
+         %{instance: inst} do
+      first = insert_unmappable(inst)
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([first])
+
+      replay = insert_unmappable(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
+      assert failure.command_id == replay.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(replay) == :failed
+      assert key_count(replay) == 1
+    end
+
+    test "single -> batch: a re-sent unmappable create is refused",
+         %{instance: inst} do
+      first = insert_unmappable(inst)
+      {:error, %Command{}} = CommandWorker.process_command_with_id(first.id)
+
+      replay = insert_unmappable(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
+      assert failure.command_id == replay.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(replay) == :failed
+    end
+
+    test "batch -> single: a re-sent unmappable create is refused",
+         %{instance: inst} do
+      first = insert_unmappable(inst)
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([first])
+
+      replay = insert_unmappable(inst)
+
+      assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
+      assert replay_id == replay.id
+      assert queue_status(replay) == :failed
+    end
+
+    # Control: no batch on either side.
+    test "single -> single: a re-sent unmappable create is refused",
+         %{instance: inst} do
+      first = insert_unmappable(inst)
+      {:error, %Command{}} = CommandWorker.process_command_with_id(first.id)
+
+      replay = insert_unmappable(inst)
+
+      assert {:error, %Command{}} = CommandWorker.process_command_with_id(replay.id)
+      assert queue_status(first) == :dead_letter
+      assert queue_status(replay) == :failed
+      assert key_count(replay) == 1
+    end
+
+    test "same batch: the second of two unmappable creates is refused",
+         %{instance: inst} do
+      first = insert_unmappable(inst)
+      second = insert_unmappable(inst)
+
+      assert {:ok, %{successes: [], failures: failures}} =
+               BatchProcessor.run_batch([first, second])
+
+      by_id = Map.new(failures, &{&1.command_id, &1.reason})
+      assert {:transformer_error, _} = by_id[first.id]
+      assert by_id[second.id] == :idempotency_violation
+      assert queue_status(first) == :dead_letter
+      assert queue_status(second) == :failed
+      assert key_count(first) == 1
+    end
+
+    # Copies only differ in mappability when their payloads differ; the
+    # unmappable copy must still be refused by the first copy's key in the
+    # batch, not collide with it at write time.
+    test "same batch: an unmappable create after a mappable copy is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      mappable = insert_create(inst, :posted, a1, a2)
+      unmappable = insert_unmappable(inst)
+
+      assert {:ok, %{successes: [success], failures: [failure]}} =
+               BatchProcessor.run_batch([mappable, unmappable])
+
+      assert success.command_id == mappable.id
+      assert failure.command_id == unmappable.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(unmappable) == :failed
+      assert Repo.aggregate(Transaction, :count) == 1
+      assert key_count(mappable) == 1
+    end
+
+    test "same batch: a mappable create after an unmappable copy is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      unmappable = insert_unmappable(inst)
+      mappable = insert_create(inst, :posted, a1, a2)
+
+      assert {:ok, %{successes: [], failures: failures}} =
+               BatchProcessor.run_batch([unmappable, mappable])
+
+      by_id = Map.new(failures, &{&1.command_id, &1.reason})
+      assert {:transformer_error, _} = by_id[unmappable.id]
+      assert by_id[mappable.id] == :idempotency_violation
+      assert queue_status(unmappable) == :dead_letter
+      assert queue_status(mappable) == :failed
+      assert Repo.aggregate(Transaction, :count) == 0
+      assert key_count(unmappable) == 1
+    end
+
+    test "an unmappable update in a batch is dead-lettered at once",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      update = insert_unmappable_update(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([update])
+      assert failure.command_id == update.id
+      assert {:transformer_error, _} = failure.reason
+      assert queue_status(update) == :dead_letter
+    end
+
+    test "an unmappable update in a batch takes its key",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      update = insert_unmappable_update(inst)
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([update])
+
+      assert key_count(update) == 1
+    end
+
+    test "batch -> batch: a re-sent unmappable update is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      first = insert_unmappable_update(inst)
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([first])
+
+      replay = insert_unmappable_update(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
+      assert failure.command_id == replay.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(replay) == :failed
+      assert key_count(replay) == 1
+    end
+
+    test "single -> batch: a re-sent unmappable update is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      first = insert_unmappable_update(inst)
+      {:error, %Command{}} = CommandWorker.process_command_with_id(first.id)
+
+      replay = insert_unmappable_update(inst)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([replay])
+      assert failure.command_id == replay.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(replay) == :failed
+    end
+
+    test "batch -> single: a re-sent unmappable update is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      first = insert_unmappable_update(inst)
+      {:ok, %{successes: [], failures: [_]}} = BatchProcessor.run_batch([first])
+
+      replay = insert_unmappable_update(inst)
+
+      assert {:error, %Command{id: replay_id}} = CommandWorker.process_command_with_id(replay.id)
+      assert replay_id == replay.id
+      assert queue_status(replay) == :failed
+    end
+
+    test "same batch: the second of two unmappable updates is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      first = insert_unmappable_update(inst)
+      second = insert_unmappable_update(inst)
+
+      assert {:ok, %{successes: [], failures: failures}} =
+               BatchProcessor.run_batch([first, second])
+
+      by_id = Map.new(failures, &{&1.command_id, &1.reason})
+      assert {:transformer_error, _} = by_id[first.id]
+      assert by_id[second.id] == :idempotency_violation
+      assert queue_status(first) == :dead_letter
+      assert queue_status(second) == :failed
+      assert key_count(first) == 1
+    end
+
+    test "same batch: an unmappable update after a mappable copy is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      mappable = insert_post(inst, a1, a2)
+      unmappable = insert_unmappable_update(inst)
+
+      assert {:ok, %{successes: [success], failures: [failure]}} =
+               BatchProcessor.run_batch([mappable, unmappable])
+
+      assert success.command_id == mappable.id
+      assert failure.command_id == unmappable.id
+      assert failure.reason == :idempotency_violation
+      assert queue_status(unmappable) == :failed
+      assert Repo.get!(Account, a1.id).posted.amount == 100
+      assert key_count(mappable) == 1
+    end
+
+    test "same batch: a mappable update after an unmappable copy is refused",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      create = insert_create(inst, :pending, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+
+      unmappable = insert_unmappable_update(inst)
+      mappable = insert_post(inst, a1, a2)
+
+      assert {:ok, %{successes: [], failures: failures}} =
+               BatchProcessor.run_batch([unmappable, mappable])
+
+      by_id = Map.new(failures, &{&1.command_id, &1.reason})
+      assert {:transformer_error, _} = by_id[unmappable.id]
+      assert by_id[mappable.id] == :idempotency_violation
+      assert queue_status(unmappable) == :dead_letter
+      assert queue_status(mappable) == :failed
+      assert Repo.get!(Account, a1.id).posted.amount == 0
+      assert key_count(unmappable) == 1
     end
   end
 
@@ -264,6 +513,16 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
       inst,
       :create_transaction,
       nil,
+      :posted,
+      entries("account:nope1", "account:nope2", 100)
+    )
+  end
+
+  defp insert_unmappable_update(inst) do
+    insert_command(
+      inst,
+      :update_transaction,
+      "post-1",
       :posted,
       entries("account:nope1", "account:nope2", 100)
     )

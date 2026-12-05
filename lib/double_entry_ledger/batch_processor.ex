@@ -54,11 +54,18 @@ defmodule DoubleEntryLedger.BatchProcessor do
   create whose key already exists is refused with `:idempotency_violation`,
   and so is every create after the first with the same `(instance_id,
   source, source_idempk)` in one batch, since they share one key. An
-  applied create takes its key; a create that fails takes none. The
-  single-command path also commits the key of a create it dead-letters for
-  an unmappable payload, but the batch fails such a create with
-  `{:transformer_error, _}` and retries it, and a key would refuse that
-  retry.
+  applied create takes its key; a create that fails takes none.
+
+  A payload the transformer cannot map never becomes mappable on retry, so,
+  as on the single-command path, an unmappable create or update is
+  dead-lettered at once with reason `{:transformer_error, _}` and takes its
+  key with the dead letter: a re-send is refused, and a corrected command is
+  sent with a fresh key. An unmappable command whose key exists, or that
+  follows an earlier command with its key in the batch, is refused with
+  `:idempotency_violation`; a mapped command that follows an unmappable one
+  with its key is refused the same way. A create with no entries
+  (`{:transformer_error, :no_entries_provided}`) is a validation failure on
+  the single-command path, so it is retried and takes no key.
 
   Updates follow the single-command path's key rule (see
   `UpdateTransactionCommand.build_transaction/4`): an update whose create
@@ -66,8 +73,8 @@ defmodule DoubleEntryLedger.BatchProcessor do
   `:idempotency_violation` when its key already exists, and otherwise takes
   its key in the batch's write — when it is applied, and when it is
   dead-lettered for a missing or dead-lettered create. An update whose create
-  is not processed yet neither reads nor takes a key: it waits and must be
-  able to retry.
+  is not processed yet takes no key and is not refused by one: it waits and
+  must be able to retry.
   """
 
   require Logger
@@ -374,7 +381,10 @@ defmodule DoubleEntryLedger.BatchProcessor do
       `{:unsupported_action, action}`.
     * Commands whose entries can't be extracted via
       `TransactionCommandTransformer.transaction_data_to_transaction_map/2`
-      become failures with reason `{:transformer_error, reason}`.
+      become failures with reason `{:transformer_error, reason}` and are
+      dead-lettered at once; an unmappable command takes its key unless it is
+      refused as a replay. A create with no entries
+      (`{:transformer_error, :no_entries_provided}`) is retried instead.
     * A `:create_transaction` whose idempotency key already exists, or that
       repeats the `source` and `source_idempk` of an earlier create in the
       same batch, becomes a failure with reason `:idempotency_violation`
@@ -683,11 +693,17 @@ defmodule DoubleEntryLedger.BatchProcessor do
     # Idempotent across retries.
     {survivors, dep_failures} = same_batch_dependency(command_inputs)
 
+    {unmappable, other_initial_failures} = Enum.split_with(initial_failures, &unmappable?/1)
+
     # One SELECT for the idempotency keys of every surviving create and
-    # update, re-read per attempt so a key taken concurrently since the
-    # last attempt is seen. A create whose key exists is refused here.
-    existing_keys = load_existing_keys(survivors, repo)
+    # update and every unmappable command, re-read per attempt so a key
+    # taken concurrently since the last attempt is seen. A create whose key
+    # exists is refused here.
+    existing_keys = load_existing_keys(survivors ++ unmappable, repo)
     {survivors, replay_failures} = refuse_replayed_creates(survivors, existing_keys)
+
+    {survivors, unmappable_failures} =
+      settle_unmappable(survivors, unmappable, existing_keys, commands)
 
     # B4 enrichment: load existing transactions for every surviving
     # :update_transaction input, run per-update validations, fill in
@@ -726,7 +742,9 @@ defmodule DoubleEntryLedger.BatchProcessor do
       successes: successes_with_journal_ids,
       failures:
         fold_plan.failures ++
-          dep_failures ++ replay_failures ++ enrich_failures ++ initial_failures,
+          dep_failures ++
+          replay_failures ++
+          unmappable_failures ++ enrich_failures ++ other_initial_failures,
       merged_accounts: fold_plan.merged_accounts
     }
 
@@ -1083,9 +1101,9 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end
   end
 
-  # One SELECT for the idempotency keys of every create and update in the
-  # batch. Returns the `{instance_id, key_hash}` pairs that already exist.
-  @spec load_existing_keys([command_input()], Ecto.Repo.t()) ::
+  # One SELECT for the idempotency keys of the given commands' inputs or
+  # failures. Returns the `{instance_id, key_hash}` pairs that already exist.
+  @spec load_existing_keys([command_input() | failure_record()], Ecto.Repo.t()) ::
           MapSet.t({Ecto.UUID.t(), binary()})
   defp load_existing_keys([], _repo), do: MapSet.new()
 
@@ -1118,10 +1136,61 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
   defp replayed_create?(_input, _existing_keys), do: false
 
-  # The keys this write takes: every applied create and update, and every
-  # update dead-lettered because its create is missing or dead-lettered.
-  # Waiting, refused, and otherwise failed commands take none (see the
-  # moduledoc for how this mirrors the single-command path).
+  # A command the transformer could not map. A create with no entries is not
+  # one: the single-command path rejects it as a validation failure.
+  @spec unmappable?(failure_record()) :: boolean()
+  defp unmappable?(%{reason: {:transformer_error, reason}}), do: reason != :no_entries_provided
+  defp unmappable?(_failure), do: false
+
+  # Unmappable commands settle as if the batch ran one command after another
+  # in claim order on the single-command path, which commits an unmappable
+  # command's key with its dead letter. One whose key exists is a replay. Of
+  # the commands left on one key (mapped or not), only the first in claim
+  # order is kept: a later one replays it. A kept unmappable command keeps its
+  # `{:transformer_error, _}` failure, which dead-letters it and takes its key
+  # in the write. Runs after `refuse_replayed_creates/2`, so no mapped create
+  # left in `command_inputs` has an existing key; a mapped update's existing
+  # key is checked in enrichment, once its create is settled.
+  @spec settle_unmappable(
+          [command_input()],
+          [failure_record()],
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          [Command.t()]
+        ) :: {[command_input()], [failure_record()]}
+  defp settle_unmappable(command_inputs, [], _existing_keys, _commands),
+    do: {command_inputs, []}
+
+  defp settle_unmappable(command_inputs, unmappable, existing_keys, commands) do
+    {replayed, fresh} =
+      Enum.split_with(unmappable, &MapSet.member?(existing_keys, idempotency_key(&1.command)))
+
+    position = commands |> Enum.with_index() |> Map.new(fn {cmd, i} -> {cmd.id, i} end)
+
+    first_by_key =
+      (command_inputs ++ fresh)
+      |> Enum.map(& &1.command)
+      |> Enum.sort_by(&Map.fetch!(position, &1.id))
+      |> Enum.reduce(%{}, fn cmd, acc -> Map.put_new(acc, idempotency_key(cmd), cmd.id) end)
+
+    first? = fn cmd -> Map.fetch!(first_by_key, idempotency_key(cmd)) == cmd.id end
+
+    {kept, refused_inputs} = Enum.split_with(command_inputs, &first?.(&1.command))
+    {dead_lettered, refused_unmappable} = Enum.split_with(fresh, &first?.(&1.command))
+
+    refusals =
+      Enum.map(
+        replayed ++ refused_unmappable ++ refused_inputs,
+        &failure(&1.command, :idempotency_violation)
+      )
+
+    {kept, dead_lettered ++ refusals}
+  end
+
+  # The keys this write takes: every applied create and update, every
+  # update dead-lettered because its create is missing or dead-lettered, and
+  # every unmappable command dead-lettered by the write. Waiting, refused, and
+  # otherwise failed commands take none (see the moduledoc for how this
+  # mirrors the single-command path).
   @spec keys_to_take(write_plan()) :: [{Ecto.UUID.t(), binary()}]
   defp keys_to_take(write_plan) do
     applied = for %{command: cmd} <- write_plan.successes, do: cmd
@@ -1131,7 +1200,10 @@ defmodule DoubleEntryLedger.BatchProcessor do
           reason in [:create_command_not_found, :create_command_in_dead_letter],
           do: cmd
 
-    Enum.map(applied ++ dead_lettered, &idempotency_key/1)
+    unmappable =
+      for failure <- write_plan.failures, unmappable?(failure), do: failure.command
+
+    Enum.map(applied ++ dead_lettered ++ unmappable, &idempotency_key/1)
   end
 
   # `{instance_id, key_hash}` of a create or update command, hashed exactly

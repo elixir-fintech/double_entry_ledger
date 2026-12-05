@@ -424,15 +424,15 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # Bad cmd: queue row marked :failed.
+      # Bad cmd: an unmappable payload is dead-lettered at once.
       bad_qi = Repo.get!(CommandQueueItem, bad.command_queue_item.id)
-      assert bad_qi.status == :failed
+      assert bad_qi.status == :dead_letter
       assert length(bad_qi.errors) == 1
     end
 
     # ── empty entry-extraction edge: all-fail batch persists nothing ─
 
-    test "all commands fail extraction: no transactions persisted, all queue rows :failed",
+    test "all commands fail extraction: no transactions persisted, all queue rows :dead_letter",
          %{instance: inst} do
       bad1 = insert_unknown_account_command(inst)
       bad2 = insert_unknown_account_command(inst)
@@ -449,11 +449,11 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       assert count(Transaction) == tx_before
       assert count(Entry) == entry_before
 
-      # Both queue rows are :failed.
+      # Both queue rows are dead-lettered: an unmappable payload is not retried.
       qi1 = Repo.get!(CommandQueueItem, bad1.command_queue_item.id)
       qi2 = Repo.get!(CommandQueueItem, bad2.command_queue_item.id)
-      assert qi1.status == :failed
-      assert qi2.status == :failed
+      assert qi1.status == :dead_letter
+      assert qi2.status == :dead_letter
     end
 
     # ── B4: update transitions through run_batch ─────────────────────

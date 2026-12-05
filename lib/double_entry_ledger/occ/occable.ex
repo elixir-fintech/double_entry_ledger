@@ -102,9 +102,11 @@ defimpl DoubleEntryLedger.Occ.Occable, for: DoubleEntryLedger.Command do
     )
   end
 
-  # An update takes its key in its processor's `build_transaction/4`, only once
-  # the create it depends on is settled; a key taken here would be committed
-  # with a revert to `:pending` and refuse the command's own retry.
+  # An update takes its key in its processor: in `build_transaction/4`, only
+  # once the create it depends on is settled, or in
+  # `handle_transaction_map_error/3` when its payload cannot be mapped. A key
+  # taken here would be committed with a revert to `:pending` and refuse the
+  # command's own retry.
   defp insert_idempotency_key(multi, %{action: :update_transaction}), do: multi
 
   defp insert_idempotency_key(multi, _command_map) do

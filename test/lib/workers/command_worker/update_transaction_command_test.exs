@@ -13,7 +13,7 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
   import DoubleEntryLedger.LeaseFixtures
 
   alias DoubleEntryLedger.{Command, PendingTransactionLookup, Repo, Transaction}
-  alias DoubleEntryLedger.Command.TransactionData
+  alias DoubleEntryLedger.Command.{IdempotencyKey, TransactionData}
   alias DoubleEntryLedger.Workers.CommandWorker
 
   alias DoubleEntryLedger.Workers.CommandWorker.{
@@ -318,6 +318,34 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
       assert error.message == ":some_accounts_not_found"
     end
 
+    # The key refuses a re-send of the same unmappable update; a corrected
+    # update is sent with a fresh update_idempk.
+    test "an unmappable update takes its key", %{instance: inst, accounts: [a | _]} = ctx do
+      %{command: %{command_map: %{source: s, source_idempk: s_id}}} =
+        new_create_transaction_command(ctx, :pending)
+
+      update = insert_unmappable_update(inst, a, s, s_id)
+
+      {:error, %{command_queue_item: %{status: :dead_letter}}} =
+        UpdateTransactionCommand.process(update)
+
+      assert key_count(update) == 1
+    end
+
+    test "a re-sent unmappable update is refused", %{instance: inst, accounts: [a | _]} = ctx do
+      %{command: %{command_map: %{source: s, source_idempk: s_id}}} =
+        new_create_transaction_command(ctx, :pending)
+
+      first = insert_unmappable_update(inst, a, s, s_id)
+      replay = insert_unmappable_update(inst, a, s, s_id)
+
+      {:error, %{command_queue_item: %{status: :dead_letter}}} =
+        UpdateTransactionCommand.process(first)
+
+      assert {:error, %Command{command_queue_item: %{status: :failed}}} =
+               UpdateTransactionCommand.process(replay)
+    end
+
     test "update command with last retry that fails", %{instance: inst} = ctx do
       %{command: pending_command} = new_create_transaction_command(ctx, :pending)
 
@@ -402,5 +430,41 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
     assert processed_transaction.id == pending_transaction.id
     assert transaction.id == pending_transaction.id
     assert processed_command.command_queue_item.processing_completed_at != nil
+  end
+
+  # An update on `s`/`s_id` whose second entry names an account that does
+  # not exist, so the transformer cannot map it.
+  defp insert_unmappable_update(inst, account, s, s_id) do
+    {:ok, command} =
+      CommandStore.create(
+        transaction_command_attrs(
+          action: :update_transaction,
+          source: s,
+          source_idempk: s_id,
+          update_idempk: "unmappable-1",
+          instance_address: inst.address,
+          payload: %TransactionData{
+            status: :posted,
+            entries: [
+              %{account_address: account.address, amount: 100, currency: "EUR"},
+              %{account_address: "nonexisting:account", amount: 100, currency: "EUR"}
+            ]
+          }
+        )
+      )
+
+    command
+  end
+
+  defp key_count(%Command{instance_id: instance_id, command_map: command_map}) do
+    key_hash =
+      instance_id
+      |> IdempotencyKey.changeset(command_map)
+      |> Ecto.Changeset.fetch_change!(:key_hash)
+
+    Repo.aggregate(
+      from(k in IdempotencyKey, where: k.instance_id == ^instance_id and k.key_hash == ^key_hash),
+      :count
+    )
   end
 end

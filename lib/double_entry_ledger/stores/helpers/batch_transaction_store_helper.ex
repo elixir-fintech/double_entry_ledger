@@ -800,8 +800,9 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   # Dependency waits and ordinary failures use Scheduling as the source of
   # truth for retry limits. Same-batch ordering waits remain pending because
   # their prerequisite is committed by this batch. Terminal dependency
-  # failures are dead-lettered immediately. Other failures use the legacy
-  # `Scheduling.build_schedule_retry_with_reason/3` as the source of truth.
+  # failures and unmappable payloads are dead-lettered immediately. Other
+  # failures use the legacy `Scheduling.build_schedule_retry_with_reason/3`
+  # as the source of truth.
   #
   # The legacy helper produces:
   #   * `schedule_retry_changeset` (status = `:failed`, retry_delay_seconds
@@ -829,6 +830,13 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
 
   defp compute_failure_outcome(%{reason: reason})
        when reason in [:create_command_not_found, :create_command_in_dead_letter],
+       do: {:dead_letter, nil, nil}
+
+  # A payload the transformer cannot map never becomes mappable on retry: it
+  # is dead-lettered at once, as on the single-command path. A create with no
+  # entries is a validation failure there, so it is retried.
+  defp compute_failure_outcome(%{reason: {:transformer_error, reason}})
+       when reason != :no_entries_provided,
        do: {:dead_letter, nil, nil}
 
   defp compute_failure_outcome(%{command: command, reason: reason}) do
