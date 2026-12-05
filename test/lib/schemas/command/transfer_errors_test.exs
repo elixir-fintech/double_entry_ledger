@@ -9,6 +9,7 @@ defmodule DoubleEntryLedger.Command.TransferErrorsTest do
   alias DoubleEntryLedger.Command.{
     AccountCommandMap,
     AccountData,
+    EntryData,
     TransactionCommandMap,
     TransactionData
   }
@@ -131,6 +132,29 @@ defmodule DoubleEntryLedger.Command.TransferErrorsTest do
 
       assert Keyword.has_key?(errors, :status)
       assert Keyword.get(errors, :status) == {"some error message", []}
+    end
+
+    # `TransactionData` reports its own entry-count errors under the same key.
+    test "transfers the entry_count error from transaction changeset to the payload" do
+      transaction_changeset =
+        Ecto.Changeset.change(%Transaction{}, %{})
+        |> Ecto.Changeset.add_error(:entry_count, "cannot change number of entries")
+
+      # A valid payload, so the only entry_count error is the transferred one.
+      command_map = %TransactionCommandMap{
+        payload: %TransactionData{
+          status: :pending,
+          entries: [
+            %EntryData{account_address: "cash:eur", amount: 100, currency: :EUR},
+            %EntryData{account_address: "capital:eur", amount: 100, currency: :EUR}
+          ]
+        }
+      }
+
+      %{changes: %{payload: %{errors: errors}}} =
+        TransferErrors.from_transaction_to_command_map_payload(command_map, transaction_changeset)
+
+      assert Keyword.get(errors, :entry_count) == {"cannot change number of entries", []}
     end
   end
 

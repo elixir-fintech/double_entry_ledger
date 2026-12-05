@@ -228,7 +228,7 @@ defmodule DoubleEntryLedger.Command.TransferErrors do
   defp build_payload_changeset(%{payload: %TransactionData{} = payload}, transaction_changeset) do
     %TransactionData{}
     |> TransactionData.changeset(TransactionData.to_map(payload))
-    |> transfer_errors_between_changesets(transaction_changeset, [:status])
+    |> transfer_errors_between_changesets(transaction_changeset, [:status, :entry_count])
     |> Changeset.put_embed(
       :entries,
       get_entry_changesets_with_errors(payload, transaction_changeset)

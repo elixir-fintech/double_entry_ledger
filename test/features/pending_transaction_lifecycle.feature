@@ -91,7 +91,6 @@ Feature: Pending transaction lifecycle
     When I attempt to post the archived transaction
     Then the update is rejected with an error containing "archived"
 
-  @wip
   Scenario: An edit that changes the number of entries is rejected
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And an asset account "savings:eur" in EUR
