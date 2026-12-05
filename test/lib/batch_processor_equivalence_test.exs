@@ -12,8 +12,10 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
   Coverage:
 
-    * Property — `StreamData`-generated corpora of 5..30 valid
-      `:create_transaction` commands hitting a pool of 8 accounts.
+    * Property — `StreamData`-generated corpora of 5..20 valid
+      `:create_transaction` commands hitting a pool of 8 accounts, updates
+      on the pending ones, and a later wave of re-sent creates and updates
+      (same idempotency keys) that both paths must refuse alike.
     * Stress — 100 balanced commands all touching the same 2 accounts
       (high contention). Also asserts Path B is meaningfully faster.
 
@@ -33,6 +35,9 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
   use DoubleEntryLedger.RepoCase, async: false
   use ExUnitProperties
+
+  # Re-sends are dead-lettered by design, and each logs an error.
+  @moduletag :capture_log
 
   alias DoubleEntryLedger.{
     Account,
@@ -98,8 +103,6 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
           Application.put_env(:double_entry_ledger, :insert_path, prior)
         end
 
-        snapshot_a = snapshot(instance_a.id)
-
         # ── Path B ────────────────────────────────────────────────
         # Batched path in two phases: creates batch first (commits all
         # the pending txs), then updates batch (sees committed creates
@@ -111,6 +114,28 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
         {:ok, _create_result} = BatchProcessor.run_batch(create_cmds_b, Repo)
         {:ok, _update_result} = BatchProcessor.run_batch(update_cmds_b, Repo)
+
+        # ── Re-sends ──────────────────────────────────────────────
+        # Once both phases are processed, re-send a subset of the creates
+        # and updates with their original idempotency keys. A pending
+        # create whose transaction is still pending is refused at enqueue
+        # (its lookup row exists); every other re-send is enqueued and must
+        # be refused by its key, on either path, without changing state.
+        {resent_creates_a, resent_updates_a} = insert_resends(instance_a, corpus)
+        Application.put_env(:double_entry_ledger, :insert_path, :insert_all)
+
+        try do
+          run_path_a_creates(resent_creates_a)
+          run_path_a_updates(resent_updates_a)
+        after
+          Application.put_env(:double_entry_ledger, :insert_path, prior)
+        end
+
+        snapshot_a = snapshot(instance_a.id)
+
+        {resent_creates_b, resent_updates_b} = insert_resends(instance_b, corpus)
+        {:ok, _resent_create_result} = BatchProcessor.run_batch(resent_creates_b, Repo)
+        {:ok, _resent_update_result} = BatchProcessor.run_batch(resent_updates_b, Repo)
 
         snapshot_b = snapshot(instance_b.id)
 
@@ -215,12 +240,35 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
         StreamData.bind(
           updates_generator(creates, eligible_idempks),
-          fn updates ->
-            StreamData.constant(%{creates: creates, updates: updates})
-          end
+          &with_resends_generator(creates, &1)
         )
       end
     )
+  end
+
+  defp with_resends_generator(creates, updates) do
+    StreamData.map(resends_generator(creates, updates), fn resends ->
+      %{creates: creates, updates: updates, resends: resends}
+    end)
+  end
+
+  # A random subset of the creates and of the updates to re-send after
+  # both have been processed: `%{creates: [idempk_idx], updates:
+  # [for_idempk_idx]}`, each re-sent at most once.
+  defp resends_generator(creates, updates) do
+    StreamData.fixed_map(%{
+      creates: subset_generator(Enum.map(creates, & &1.idempk_idx)),
+      updates: subset_generator(Enum.map(updates, & &1.for_idempk_idx))
+    })
+  end
+
+  defp subset_generator([]), do: StreamData.constant([])
+
+  defp subset_generator(items) do
+    items
+    |> StreamData.member_of()
+    |> StreamData.list_of(max_length: length(items))
+    |> StreamData.map(&Enum.uniq/1)
   end
 
   defp create_generator(addrs) do
@@ -396,8 +444,41 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
     {create_cmds, []}
   end
 
+  # Re-insert the corpus's chosen creates and updates, in corpus order, with
+  # their original idempotency keys. A pending create whose transaction is
+  # still pending is refused at enqueue; it is dropped here, as it is on both
+  # paths alike.
+  defp insert_resends(instance, %{creates: creates, updates: updates, resends: resends}) do
+    creates_by_idempk_idx = Map.new(creates, &{&1.idempk_idx, &1})
+
+    create_cmds =
+      creates
+      |> Enum.filter(&(&1.idempk_idx in resends.creates))
+      |> Enum.map(&try_insert_create_command(instance, &1))
+      |> Enum.reject(&is_nil/1)
+
+    update_cmds =
+      updates
+      |> Enum.filter(&(&1.for_idempk_idx in resends.updates))
+      |> Enum.map(&insert_update_command(instance, &1, creates_by_idempk_idx))
+
+    {create_cmds, update_cmds}
+  end
+
   defp insert_create_command(instance, spec) do
-    attrs = %TransactionCommandMap{
+    {:ok, command} = CommandStore.create(create_attrs(instance, spec))
+    Repo.preload(command, [:command_queue_item], force: true)
+  end
+
+  defp try_insert_create_command(instance, spec) do
+    case CommandStore.create(create_attrs(instance, spec)) do
+      {:ok, command} -> Repo.preload(command, [:command_queue_item], force: true)
+      {:error, :pending_transaction_idempotency_violation} -> nil
+    end
+  end
+
+  defp create_attrs(instance, spec) do
+    %TransactionCommandMap{
       action: :create_transaction,
       instance_address: instance.address,
       source: "equivalence_test",
@@ -410,9 +491,6 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
         ]
       }
     }
-
-    {:ok, command} = CommandStore.create(attrs)
-    Repo.preload(command, [:command_queue_item], force: true)
   end
 
   defp insert_update_command(instance, update_spec, creates_by_idempk_idx) do
@@ -500,7 +578,8 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
     # Key by (action, source_idempk, update_idempk) so creates and
     # updates with the same source_idempk are distinguished. Both must
-    # appear in the snapshot for a mixed corpus.
+    # appear in the snapshot for a mixed corpus. A re-send shares its
+    # original's key, so each key holds the sorted list of its rows.
     from(c in DoubleEntryLedger.Command,
       join: qi in DoubleEntryLedger.CommandQueueItem,
       on: qi.command_id == c.id,
@@ -516,15 +595,16 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
       }
     )
     |> Repo.all()
-    |> Map.new(fn row ->
-      {{row.action, row.idempk, row.update_idempk},
-       %{
-         status: row.status,
-         retry_count: row.retry_count,
-         errors_count: length(row.errors || []),
-         processor_id_present: not is_nil(row.processor_id)
-       }}
-    end)
+    |> Enum.group_by(
+      &{&1.action, &1.idempk, &1.update_idempk},
+      &%{
+        status: &1.status,
+        retry_count: &1.retry_count,
+        errors_count: length(&1.errors || []),
+        processor_id_present: not is_nil(&1.processor_id)
+      }
+    )
+    |> Map.new(fn {key, rows} -> {key, Enum.sort(rows)} end)
   end
 
   defp snapshot_row_counts(instance_id) do
@@ -712,8 +792,11 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
     |> Enum.join("\n")
   end
 
-  defp corpus_diagnostic(%{creates: creates, updates: updates}) do
-    summary = "#{length(creates)} creates, #{length(updates)} updates"
+  defp corpus_diagnostic(%{creates: creates, updates: updates, resends: resends}) do
+    summary =
+      "#{length(creates)} creates, #{length(updates)} updates, " <>
+        "re-sent creates #{inspect(resends.creates)}, re-sent updates #{inspect(resends.updates)}"
+
     first = Enum.take(creates ++ updates, 3)
     {summary, first}
   end
