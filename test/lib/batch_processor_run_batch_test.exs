@@ -896,22 +896,35 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
     end
 
     # Install a `MockRepo.all` stub that, on each call, calls the real
-    # `Repo.all`, then — if the call count is < `bump_until` — bumps
-    # the `lock_version` of every returned account so the next write
-    # path sees a stale row. The Agent persists the counter across
-    # retries and across recursive `run_batch/2` calls.
+    # `Repo.all`, then — for the account preload
+    # (`from a in Account, where: a.id in ^ids`), if its call count is
+    # < `bump_until` — bumps the `lock_version` of every returned account
+    # so the next write path sees a stale row. The Agent persists the
+    # counter across retries and across recursive `run_batch/2` calls.
     #
-    # The orchestrator's only `repo.all` callsite is the account
-    # preload (`from a in Account, where: a.id in ^ids`), so the
-    # stub assumes the result is a list of `Account` structs.
+    # The orchestrator's other `repo.all` callsites (the idempotency key
+    # read, the update lookups) are passed through uncounted.
     defp stub_all_with_bumps(agent, bump_until) do
       stub(DoubleEntryLedger.MockRepo, :all, fn query ->
-        accounts = Repo.all(query)
-        n = Agent.get_and_update(agent, fn c -> {c, c + 1} end)
-        maybe_bump(accounts, n, bump_until)
-        accounts
+        rows = Repo.all(query)
+        count_and_bump(query, rows, agent, bump_until)
+        rows
       end)
     end
+
+    # Count-or-skip dispatch on the queried schema, via pattern match for
+    # the same reason as `maybe_bump/3`.
+    defp count_and_bump(
+           %Ecto.Query{from: %{source: {_table, DoubleEntryLedger.Account}}},
+           accounts,
+           agent,
+           bump_until
+         ) do
+      n = Agent.get_and_update(agent, fn c -> {c, c + 1} end)
+      maybe_bump(accounts, n, bump_until)
+    end
+
+    defp count_and_bump(_query, _rows, _agent, _bump_until), do: :ok
 
     # Bump-or-skip dispatch via guard — keeps test stub-helpers free
     # of `if`/`case`/`cond`.

@@ -189,7 +189,7 @@ defmodule DoubleEntryLedger.BatchProcessorUpdateReplayTest do
       stub(DoubleEntryLedger.MockRepo, :transaction, fn fun -> Repo.transaction(fun) end)
       stub(DoubleEntryLedger.MockRepo, :query!, fn sql, params -> Repo.query!(sql, params) end)
 
-      # repo.all calls for one update: lookups (0), keys (1), accounts (2).
+      # repo.all calls for one update: keys (0), lookups (1), accounts (2).
       stub(DoubleEntryLedger.MockRepo, :all, fn query ->
         n = Agent.get_and_update(agent, fn c -> {c, c + 1} end)
         maybe_take_key(n, edit_a)

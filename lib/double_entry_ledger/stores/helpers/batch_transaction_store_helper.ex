@@ -145,7 +145,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   end
 
   @doc """
-  Inserts update idempotency keys in one round-trip.
+  Inserts create and update idempotency keys in one round-trip.
 
   Takes `{instance_id, key_hash}` pairs, hashed as by
   `DoubleEntryLedger.Command.IdempotencyKey.changeset/2`. The insert skips a
@@ -153,7 +153,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   fail the statement; instead, when fewer keys are inserted than given, it
   raises `Ecto.StaleEntryError` like the account and transaction guards of
   `write_successes/3`. `BatchProcessor.run_batch/2` then retries, re-reads
-  the existing keys, and refuses the update whose key was taken
+  the existing keys, and refuses the create or update whose key was taken
   concurrently.
 
   Returns `:ok` immediately (no SQL) when `keys == []`.
@@ -487,12 +487,16 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
             {cast, st}
           end)
 
-        # The placeholder-reservation pattern: command persistence
-        # inserts a `pending_transaction_lookup` row with
-        # `transaction_id = NULL` at command-map time (the unique index
-        # on `(instance_id, source, source_idempk)` doubles as the
-        # idempotency guard). The writer then upserts to fill in
-        # `transaction_id` / `journal_event_id` once the tx commits.
+        # The placeholder-reservation pattern: enqueueing a `:pending`
+        # create (`CommandStore.create/1`) inserts a
+        # `pending_transaction_lookup` row with `transaction_id = NULL`;
+        # its key on `(instance_id, source, source_idempk)` refuses a
+        # second pending create only while that row exists. It is not the
+        # create's idempotency guard — the row is deleted once the
+        # transaction is posted or archived, and posted creates have
+        # none — the create's idempotency key is (see `BatchProcessor`).
+        # The writer then upserts to fill in `transaction_id` /
+        # `journal_event_id` once the tx commits.
         # `DO UPDATE` is therefore the load-bearing arm, not a silent
         # overwrite — by the time a CONFLICT fires, the existing row
         # is the matching placeholder and EXCLUDED.* carries the
@@ -908,7 +912,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
     do: "update: original create command has not been processed yet"
 
   defp reason_to_message(:idempotency_violation),
-    do: "update: idempotency violation: an update with this update_idempk was already handled"
+    do: "idempotency violation: a command with this idempotency key was already handled"
 
   defp reason_to_message(:transaction_not_pending),
     do: "update: target transaction is not in :pending status"
