@@ -14,8 +14,11 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
     * Property — `StreamData`-generated corpora of 5..20 valid
       `:create_transaction` commands hitting a pool of 8 accounts, updates
-      on the pending ones, and a later wave of re-sent creates and updates
-      (same idempotency keys) that both paths must refuse alike.
+      on the pending ones, a later wave of re-sent creates and updates
+      (same idempotency keys) that both paths must refuse alike, and a last
+      wave of second updates (fresh `update_idempk`s) on any create, which
+      both paths must reject alike when the transaction is posted or
+      archived by then.
     * Stress — 100 balanced commands all touching the same 2 accounts
       (high contention). Also asserts Path B is meaningfully faster.
 
@@ -131,11 +134,29 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
           Application.put_env(:double_entry_ledger, :insert_path, prior)
         end
 
-        snapshot_a = snapshot(instance_a.id)
-
         {resent_creates_b, resent_updates_b} = insert_resends(instance_b, corpus)
         {:ok, _resent_create_result} = BatchProcessor.run_batch(resent_creates_b, Repo)
         {:ok, _resent_update_result} = BatchProcessor.run_batch(resent_updates_b, Repo)
+
+        # ── Late updates ──────────────────────────────────────────
+        # Last, send second updates with fresh `update_idempk`s. One whose
+        # transaction is still pending is applied; one whose transaction is
+        # posted or archived by now (created as posted, or finalized by its
+        # first update) has no lookup row and must be rejected for its
+        # state, without a key, on either path.
+        late_updates_a = insert_late_updates(instance_a, corpus)
+        Application.put_env(:double_entry_ledger, :insert_path, :insert_all)
+
+        try do
+          run_path_a_updates(late_updates_a)
+        after
+          Application.put_env(:double_entry_ledger, :insert_path, prior)
+        end
+
+        snapshot_a = snapshot(instance_a.id)
+
+        late_updates_b = insert_late_updates(instance_b, corpus)
+        {:ok, _late_update_result} = BatchProcessor.run_batch(late_updates_b, Repo)
 
         snapshot_b = snapshot(instance_b.id)
 
@@ -211,7 +232,9 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
   # ─────────────────────────────────────────────────────────────────
 
   # Generates a mixed corpus: 5..20 creates plus 0..N updates targeting
-  # the :pending creates. Returns `%{creates: [...], updates: [...]}`.
+  # the :pending creates, the re-sends, and 0..N late updates targeting any
+  # create. Returns `%{creates: [...], updates: [...], resends: %{...},
+  # late_updates: [...]}`.
   #
   # Each create:
   #   - has exactly 2 entries (one debit, one credit, balanced)
@@ -225,6 +248,9 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
   #   - new_amount in [@amount_min, @amount_max] (may differ from create)
   #   - At most one update per create (multi-update chains would test
   #     the OCC retry path, which is exercised separately)
+  #
+  # Each late update has the same shape, targets any create (posted ones
+  # too), and is processed in a later wave than the create's first update.
   defp corpus_generator do
     addrs = Enum.map(1..@num_accounts, &account_address/1)
 
@@ -240,16 +266,19 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
 
         StreamData.bind(
           updates_generator(creates, eligible_idempks),
-          &with_resends_generator(creates, &1)
+          &with_later_waves_generator(creates, &1)
         )
       end
     )
   end
 
-  defp with_resends_generator(creates, updates) do
-    StreamData.map(resends_generator(creates, updates), fn resends ->
-      %{creates: creates, updates: updates, resends: resends}
-    end)
+  defp with_later_waves_generator(creates, updates) do
+    StreamData.fixed_map(%{
+      creates: StreamData.constant(creates),
+      updates: StreamData.constant(updates),
+      resends: resends_generator(creates, updates),
+      late_updates: updates_generator(creates, Enum.map(creates, & &1.idempk_idx))
+    })
   end
 
   # A random subset of the creates and of the updates to re-send after
@@ -435,7 +464,10 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
   defp insert_commands(instance, %{creates: creates, updates: updates}) do
     create_cmds = Enum.map(creates, &insert_create_command(instance, &1))
     creates_by_idempk_idx = Map.new(creates, &{&1.idempk_idx, &1})
-    update_cmds = Enum.map(updates, &insert_update_command(instance, &1, creates_by_idempk_idx))
+
+    update_cmds =
+      Enum.map(updates, &insert_update_command(instance, &1, creates_by_idempk_idx, "upd"))
+
     {create_cmds, update_cmds}
   end
 
@@ -460,9 +492,16 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
     update_cmds =
       updates
       |> Enum.filter(&(&1.for_idempk_idx in resends.updates))
-      |> Enum.map(&insert_update_command(instance, &1, creates_by_idempk_idx))
+      |> Enum.map(&insert_update_command(instance, &1, creates_by_idempk_idx, "upd"))
 
     {create_cmds, update_cmds}
+  end
+
+  # Insert the corpus's late updates: second updates, each with its own
+  # `update_idempk`, so no key refuses them.
+  defp insert_late_updates(instance, %{creates: creates, late_updates: late_updates}) do
+    creates_by_idempk_idx = Map.new(creates, &{&1.idempk_idx, &1})
+    Enum.map(late_updates, &insert_update_command(instance, &1, creates_by_idempk_idx, "late"))
   end
 
   defp insert_create_command(instance, spec) do
@@ -493,7 +532,7 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
     }
   end
 
-  defp insert_update_command(instance, update_spec, creates_by_idempk_idx) do
+  defp insert_update_command(instance, update_spec, creates_by_idempk_idx, update_idempk_prefix) do
     create = Map.fetch!(creates_by_idempk_idx, update_spec.for_idempk_idx)
 
     attrs = %TransactionCommandMap{
@@ -501,7 +540,7 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
       instance_address: instance.address,
       source: "equivalence_test",
       source_idempk: "idempk_#{create.idempk_idx}",
-      update_idempk: "upd_#{create.idempk_idx}",
+      update_idempk: "#{update_idempk_prefix}_#{create.idempk_idx}",
       payload: %DoubleEntryLedger.Command.TransactionData{
         status: update_spec.new_status,
         entries: [
@@ -646,6 +685,13 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
           from(p in DoubleEntryLedger.PendingTransactionLookup,
             where: p.instance_id == ^instance_id,
             select: count(p.source_idempk)
+          )
+        ),
+      idempotency_keys:
+        Repo.one(
+          from(k in DoubleEntryLedger.Command.IdempotencyKey,
+            where: k.instance_id == ^instance_id,
+            select: count(k.key_hash)
           )
         )
     }
@@ -792,10 +838,16 @@ defmodule DoubleEntryLedger.BatchProcessorEquivalenceTest do
     |> Enum.join("\n")
   end
 
-  defp corpus_diagnostic(%{creates: creates, updates: updates, resends: resends}) do
+  defp corpus_diagnostic(%{
+         creates: creates,
+         updates: updates,
+         resends: resends,
+         late_updates: late_updates
+       }) do
     summary =
       "#{length(creates)} creates, #{length(updates)} updates, " <>
-        "re-sent creates #{inspect(resends.creates)}, re-sent updates #{inspect(resends.updates)}"
+        "re-sent creates #{inspect(resends.creates)}, re-sent updates #{inspect(resends.updates)}, " <>
+        "late updates on #{inspect(Enum.map(late_updates, & &1.for_idempk_idx))}"
 
     first = Enum.take(creates ++ updates, 3)
     {summary, first}
