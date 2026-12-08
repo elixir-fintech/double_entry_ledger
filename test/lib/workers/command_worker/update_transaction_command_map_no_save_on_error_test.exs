@@ -75,6 +75,26 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
                UpdateTransactionCommandMapNoSaveOnError.process(update_transaction_command_map)
     end
 
+    # A posted transaction is final: the caller gets the transaction's status
+    # error on the payload.
+    test "an update of a posted transaction returns the status error on the payload", ctx do
+      %{command: pending_command} = new_create_transaction_command(ctx, :pending)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(pending_command)
+
+      {:ok, _transaction, _command} =
+        UpdateTransactionCommandMapNoSaveOnError.process(
+          update_transaction_command_map(ctx, pending_command, :posted)
+        )
+
+      assert {:error, %Changeset{} = changeset} =
+               UpdateTransactionCommandMapNoSaveOnError.process(
+                 update_transaction_command_map(ctx, pending_command, :posted)
+               )
+
+      assert %{payload: %{status: ["cannot update when in :posted state"]}} =
+               Changeset.traverse_errors(changeset, fn {message, _opts} -> message end)
+    end
+
     test "return TransactionCommandMap changeset for other errors", ctx do
       command_map = %{
         create_transaction_command_map(ctx, :pending)

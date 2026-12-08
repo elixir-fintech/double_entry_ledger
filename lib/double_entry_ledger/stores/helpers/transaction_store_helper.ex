@@ -279,6 +279,9 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   with the transaction have been updated in the meantime. In this case it returns an error tuple
   which is then converted to an Ecto.Multi.failure() to be handled by the caller.
 
+  A transaction that is already `:posted` or `:archived` is not updated: the step fails with the
+  changeset of `Transaction.finalized_changeset/2`, which carries the status error.
+
   ## Parameters
 
     - `multi` - The existing `Ecto.Multi` struct.
@@ -303,10 +306,9 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
         end
         |> Repo.preload([entries: :account], force: true)
 
-      transition = update_transition(transaction, attrs)
-
       try do
-        Transaction.changeset(transaction, attrs, transition)
+        transaction
+        |> update_changeset(attrs)
         |> repo.update()
       rescue
         e in Ecto.StaleEntryError ->
@@ -362,6 +364,16 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
       {:ok, count}
     end)
   end
+
+  # A posted or archived transaction has no transition left: its changeset
+  # only carries the status error, so the update fails as a validation error.
+  @spec update_changeset(Transaction.t(), map()) :: Ecto.Changeset.t()
+  defp update_changeset(%{status: :pending} = transaction, attrs) do
+    Transaction.changeset(transaction, attrs, update_transition(transaction, attrs))
+  end
+
+  defp update_changeset(transaction, attrs),
+    do: Transaction.finalized_changeset(transaction, attrs)
 
   @spec update_transition(Transaction.t(), map()) :: Types.trx_types()
   defp update_transition(%{status: :pending}, %{status: :posted}), do: :pending_to_posted

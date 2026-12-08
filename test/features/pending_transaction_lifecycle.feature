@@ -77,13 +77,11 @@ Feature: Pending transaction lifecycle
     When I attempt to create an archived transaction of 20000 EUR between "cash:eur" and "capital:eur"
     Then the transaction is rejected with an error containing "archived"
 
-  @wip
   Scenario: A posted transaction cannot be updated
     Given I create a posted transaction of 5000 EUR between "cash:eur" and "capital:eur"
     When I attempt to post that transaction again
     Then the update is rejected with an error containing "posted"
 
-  @wip
   Scenario: An archived transaction cannot be updated
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And I archive the pending transaction

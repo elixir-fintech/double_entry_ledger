@@ -209,6 +209,26 @@ defmodule DoubleEntryLedger.Transaction do
   def terminal?(status) when status in @states, do: false
 
   @doc """
+  Changeset for an update of a transaction that has left `:pending`.
+
+  A `:posted` or `:archived` transaction is final, so the changeset is always
+  invalid: it carries the `:status` error `cannot update when in :posted state`
+  (or `:archived`) and changes no entry.
+
+  ## Parameters
+    - `transaction`: The posted or archived transaction
+    - `attrs`: The attributes of the rejected update
+
+  ## Returns
+    An invalid `Ecto.Changeset` with the status error
+  """
+  @spec finalized_changeset(Transaction.t(), map()) :: Ecto.Changeset.t()
+  def finalized_changeset(%{status: status} = transaction, attrs)
+      when status in @terminal_states do
+    transaction_changeset(transaction, attrs)
+  end
+
+  @doc """
   Pure invariant: sum of debit amounts equals sum of credit amounts per currency.
 
   This is the same business rule that

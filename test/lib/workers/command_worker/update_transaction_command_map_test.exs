@@ -12,6 +12,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
   import DoubleEntryLedger.InstanceFixtures
 
   alias DoubleEntryLedger.{Command, Transaction}
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.Command.TransactionCommandMap, as: TransactionCommandMapSchema
   alias DoubleEntryLedger.Stores.CommandStore
   alias DoubleEntryLedger.Workers.CommandWorker
@@ -270,6 +271,98 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
       assert a2_errors == %{}
       assert a3_errors == %{account_id: ["cannot change the account of an entry"]}
     end
+  end
+
+  # A posted or archived transaction is final. An update of one is rejected
+  # like any other invalid update on this path: the caller gets the
+  # transaction's status error on the payload, and nothing is saved.
+  describe "process/2 on a finalized transaction" do
+    setup [:create_instance, :create_accounts]
+
+    test "posting a transaction created as posted is rejected", ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :posted)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(create_command)
+      balances = balances(ctx)
+      post_again = update_transaction_command_map(ctx, create_command, :posted)
+
+      assert {:error, %Changeset{} = changeset} = UpdateTransactionCommandMap.process(post_again)
+
+      assert %{payload: %{status: ["cannot update when in :posted state"]}} =
+               error_messages(changeset)
+
+      assert saved_command_count(post_again) == 0
+      assert key_count(ctx, post_again) == 0
+      assert balances(ctx) == balances
+    end
+
+    test "posting a transaction already posted is rejected", ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :pending)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(create_command)
+
+      {:ok, _transaction, _command} =
+        UpdateTransactionCommandMap.process(
+          update_transaction_command_map(ctx, create_command, :posted)
+        )
+
+      balances = balances(ctx)
+      post_again = update_transaction_command_map(ctx, create_command, :posted)
+
+      assert {:error, %Changeset{} = changeset} = UpdateTransactionCommandMap.process(post_again)
+
+      assert %{payload: %{status: ["cannot update when in :posted state"]}} =
+               error_messages(changeset)
+
+      assert saved_command_count(post_again) == 0
+      assert key_count(ctx, post_again) == 0
+      assert balances(ctx) == balances
+    end
+
+    test "posting an archived transaction is rejected", ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :pending)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(create_command)
+
+      {:ok, _transaction, _command} =
+        UpdateTransactionCommandMap.process(
+          update_transaction_command_map(ctx, create_command, :archived)
+        )
+
+      balances = balances(ctx)
+      post = update_transaction_command_map(ctx, create_command, :posted)
+
+      assert {:error, %Changeset{} = changeset} = UpdateTransactionCommandMap.process(post)
+
+      assert %{payload: %{status: ["cannot update when in :archived state"]}} =
+               error_messages(changeset)
+
+      assert saved_command_count(post) == 0
+      assert key_count(ctx, post) == 0
+      assert balances(ctx) == balances
+    end
+  end
+
+  # Posted, pending and available balances of the first two accounts.
+  defp balances(ctx) do
+    {return_posted_balances(ctx), return_pending_balances(ctx), return_available_balances(ctx)}
+  end
+
+  # Commands stored for the update with this command map's `update_idempk`.
+  defp saved_command_count(%TransactionCommandMapSchema{update_idempk: update_idempk}) do
+    Repo.aggregate(
+      from(c in Command, where: fragment("command_map->>'update_idempk' = ?", ^update_idempk)),
+      :count
+    )
+  end
+
+  defp key_count(%{instance: %{id: instance_id}}, command_map) do
+    key_hash =
+      instance_id
+      |> IdempotencyKey.changeset(command_map)
+      |> Changeset.fetch_change!(:key_hash)
+
+    Repo.aggregate(
+      from(k in IdempotencyKey, where: k.instance_id == ^instance_id and k.key_hash == ^key_hash),
+      :count
+    )
   end
 
   # A create or update of transaction `source_idempk`, with `{account,

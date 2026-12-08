@@ -208,6 +208,48 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
                "create Command not found for Update Command (id: #{command.id})"
     end
 
+    # A posted or archived transaction is final: the update can never apply,
+    # so it is dead-lettered at once with the transaction's state in its
+    # error. Like any update the transaction rejects, it takes no key.
+    test "an update of a posted transaction is dead-lettered with the state in its error",
+         %{instance: inst} = ctx do
+      %{command: pending_command} = new_create_transaction_command(ctx, :pending)
+
+      {:ok, _transaction, %{command_map: %{source: s, source_idempk: s_id}}} =
+        CreateTransactionCommand.process(pending_command)
+
+      {:ok, post} = new_update_transaction_command(s, s_id, inst.address, :posted)
+      {:ok, _transaction, _command} = UpdateTransactionCommand.process(post)
+      {:ok, post_again} = new_update_transaction_command(s, s_id, inst.address, :posted)
+
+      assert {:error, %Command{command_queue_item: cqi}} =
+               UpdateTransactionCommand.process(post_again)
+
+      assert cqi.status == :dead_letter
+      assert [error | _] = cqi.errors
+      assert error.message =~ "cannot update when in :posted state"
+      assert key_count(post_again) == 0
+    end
+
+    test "an update of an archived transaction is dead-lettered with the state in its error",
+         %{instance: inst} = ctx do
+      %{command: pending_command} = new_create_transaction_command(ctx, :pending)
+
+      {:ok, _transaction, %{command_map: %{source: s, source_idempk: s_id}}} =
+        CreateTransactionCommand.process(pending_command)
+
+      {:ok, archive} = new_update_transaction_command(s, s_id, inst.address, :archived)
+      {:ok, _transaction, _command} = UpdateTransactionCommand.process(archive)
+      {:ok, post} = new_update_transaction_command(s, s_id, inst.address, :posted)
+
+      assert {:error, %Command{command_queue_item: cqi}} = UpdateTransactionCommand.process(post)
+
+      assert cqi.status == :dead_letter
+      assert [error | _] = cqi.errors
+      assert error.message =~ "cannot update when in :archived state"
+      assert key_count(post) == 0
+    end
+
     test "back to pending when create command is still pending", %{instance: inst} = ctx do
       %{command: %{id: e_id, command_map: %{source: s, source_idempk: s_id}}} =
         new_create_transaction_command(ctx, :pending)

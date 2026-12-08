@@ -34,7 +34,7 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
     Transaction
   }
 
-  alias DoubleEntryLedger.Command.TransactionData
+  alias DoubleEntryLedger.Command.{IdempotencyKey, TransactionData}
   alias DoubleEntryLedger.CommandQueue.Scheduling
   alias DoubleEntryLedger.Stores.CommandStore
 
@@ -104,6 +104,19 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       )
 
     reload_command_with_qi(command.id)
+  end
+
+  # Idempotency keys stored for the command.
+  defp key_count(%Command{instance_id: instance_id, command_map: command_map}) do
+    key_hash =
+      instance_id
+      |> IdempotencyKey.changeset(command_map)
+      |> Ecto.Changeset.fetch_change!(:key_hash)
+
+    Repo.aggregate(
+      from(k in IdempotencyKey, where: k.instance_id == ^instance_id and k.key_hash == ^key_hash),
+      :count
+    )
   end
 
   # Seed a :pending transaction by running `run_batch/2` on a fresh
@@ -633,6 +646,48 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
 
       assert failure.reason == :transaction_not_pending
       assert [_error] = Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).errors
+    end
+
+    # Posting or archiving deletes the lookup row, so a later update finds
+    # none. The transaction still exists and is final: the update is
+    # dead-lettered as `:transaction_not_pending`, not as a missing create,
+    # and takes no key (as on the single-command path).
+    test "update of a posted transaction with no lookup row yields :transaction_not_pending",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      {create_cmd, _tx_id} = seed_pending_tx(inst, a1, a2)
+      %{source: source, source_idempk: source_idempk} = create_cmd.command_map
+
+      post_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([post_cmd])
+
+      update_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+
+      assert {:ok, %{successes: [], failures: [failure]}} =
+               BatchProcessor.run_batch([update_cmd])
+
+      assert failure.command_id == update_cmd.id
+      assert failure.reason == :transaction_not_pending
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
+      assert key_count(update_cmd) == 0
+    end
+
+    test "update of an archived transaction with no lookup row yields :transaction_not_pending",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      {create_cmd, _tx_id} = seed_pending_tx(inst, a1, a2)
+      %{source: source, source_idempk: source_idempk} = create_cmd.command_map
+
+      archive_cmd = insert_update_command(inst, source, source_idempk, :archived, [])
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([archive_cmd])
+
+      update_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+
+      assert {:ok, %{successes: [], failures: [failure]}} =
+               BatchProcessor.run_batch([update_cmd])
+
+      assert failure.command_id == update_cmd.id
+      assert failure.reason == :transaction_not_pending
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
+      assert key_count(update_cmd) == 0
     end
 
     test "update with mismatched entry count yields :entry_count_mismatch",

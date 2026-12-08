@@ -800,9 +800,10 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   # Dependency waits and ordinary failures use Scheduling as the source of
   # truth for retry limits. Same-batch ordering waits remain pending because
   # their prerequisite is committed by this batch. Terminal dependency
-  # failures, idempotency violations and unmappable payloads are
-  # dead-lettered immediately. Other failures use the legacy
-  # `Scheduling.build_schedule_retry_with_reason/3` as the source of truth.
+  # failures, updates of a posted or archived transaction, idempotency
+  # violations and unmappable payloads are dead-lettered immediately. Other
+  # failures use the legacy `Scheduling.build_schedule_retry_with_reason/3`
+  # as the source of truth.
   #
   # The legacy helper produces:
   #   * `schedule_retry_changeset` (status = `:failed`, retry_delay_seconds
@@ -835,6 +836,12 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   defp compute_failure_outcome(%{reason: reason})
        when reason in [:create_command_not_found, :create_command_in_dead_letter],
        do: {:dead_letter, nil, nil}
+
+  # A posted or archived transaction never returns to `:pending`: a retry
+  # would be rejected again. Dead-letter it at once, as the single-command
+  # path does for an update the transaction rejects.
+  defp compute_failure_outcome(%{reason: :transaction_not_pending}),
+    do: {:dead_letter, nil, nil}
 
   # A key conflict only happens against a committed key, and keys are never
   # deleted: a retry would be refused again. Dead-letter it at once, as on

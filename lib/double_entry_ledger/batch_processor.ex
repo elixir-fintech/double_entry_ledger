@@ -83,6 +83,20 @@ defmodule DoubleEntryLedger.BatchProcessor do
   dead-lettered for a missing or dead-lettered create. An update whose create
   is not processed yet takes no key and is not refused by one: it waits and
   must be able to retry.
+
+  ## Updates of a posted or archived transaction
+
+  An update finds its transaction through `pending_transaction_lookup`,
+  which holds pending transactions only: the row is deleted when the
+  transaction is posted or archived, and a transaction created as posted
+  never has one. For updates without a row (and without an existing key) the
+  batch reads the creates' journal events in one more SELECT; when that
+  finds a posted or archived transaction the update fails with
+  `:transaction_not_pending`, otherwise with `:create_command_not_found`. A
+  batch whose updates all have a lookup row does not run that SELECT. A
+  posted or archived transaction is final, so `:transaction_not_pending` is
+  dead-lettered at once and, like every update the transaction rejects on
+  the single-command path, takes no key.
   """
 
   require Logger
@@ -94,6 +108,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
     Balance,
     Command,
     Entry,
+    JournalEvent,
     PendingTransactionLookup,
     Telemetry,
     Transaction
@@ -191,8 +206,9 @@ defmodule DoubleEntryLedger.BatchProcessor do
     * Idempotency key: `:idempotency_violation`.
     * Update enrichment: `:create_command_not_processed` (waits),
       `:create_command_not_found`, `:create_command_in_dead_letter`,
-      `:transaction_not_pending`, `:entry_count_mismatch`,
-      `:entry_account_mismatch`, `:entry_type_changed`.
+      `:transaction_not_pending` (the transaction is posted or archived),
+      `:entry_count_mismatch`, `:entry_account_mismatch`,
+      `:entry_type_changed`.
 
   `DoubleEntryLedger.Stores.BatchTransactionStoreHelper` maps each reason to
   the command's queue status.
@@ -983,6 +999,10 @@ defmodule DoubleEntryLedger.BatchProcessor do
   # Re-runs per retry attempt. Failures are recomputed from scratch each
   # attempt — a transaction may have flipped out of `:pending` between
   # attempts, demoting a candidate-success to `:transaction_not_pending`.
+  #
+  # An update with no lookup row is checked against the journal events (see
+  # `load_finalized_triples/4`): its transaction may be posted or archived,
+  # which is `:transaction_not_pending` too, not a missing create.
   @spec enrich_updates_with_existing(
           [command_input()],
           MapSet.t({Ecto.UUID.t(), binary()}),
@@ -1001,8 +1021,9 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end
   end
 
-  # Load every update target's lookup row in one SELECT, then reduce over
-  # the updates, checking each against the batch's existing idempotency
+  # Load every update target's lookup row in one SELECT (and, when an update
+  # has none, the posted or archived transactions in one more), then reduce
+  # over the updates, checking each against the batch's existing idempotency
   # keys, to produce a `cmd.id => enriched_input` map plus a list of
   # per-update failures (lookup-not-found, replayed keys, validation errors).
   @spec build_enriched_map(
@@ -1012,10 +1033,11 @@ defmodule DoubleEntryLedger.BatchProcessor do
         ) :: {%{Ecto.UUID.t() => command_input()}, [failure_record()]}
   defp build_enriched_map(updates, existing_keys, repo) do
     lookups_by_triple = load_lookups_batched(updates, repo)
+    finalized_triples = load_finalized_triples(updates, lookups_by_triple, existing_keys, repo)
 
     {enriched_map, fails_rev} =
       Enum.reduce(updates, {%{}, []}, fn input, acc ->
-        enrich_one(input, lookups_by_triple, existing_keys, acc)
+        enrich_one(input, lookups_by_triple, finalized_triples, existing_keys, acc)
       end)
 
     {enriched_map, Enum.reverse(fails_rev)}
@@ -1030,13 +1052,21 @@ defmodule DoubleEntryLedger.BatchProcessor do
   # update whose create is not processed yet waits before its key is checked
   # (the key is already loaded, but a key never refuses a waiting update);
   # once the create is settled the key is checked first, so a replay is
-  # refused whether its create is processed, missing, or dead-lettered.
-  defp enrich_one(input, lookups_by_triple, existing_keys, {enriched_map, fails}) do
+  # refused whether its create is processed, missing, or dead-lettered, and
+  # whether its transaction is still pending or not.
+  defp enrich_one(
+         input,
+         lookups_by_triple,
+         finalized_triples,
+         existing_keys,
+         {enriched_map, fails}
+       ) do
     cmd = input.command
 
     with lookup <- Map.get(lookups_by_triple, triple_for(cmd)),
          :ok <- await_create(lookup),
          :ok <- refuse_replay(cmd, existing_keys),
+         :ok <- refuse_finalized(cmd, finalized_triples),
          :ok <- require_create(lookup),
          {:ok, input} <- pre_validate(input, lookup),
          {:ok, enriched} <- pair_and_build(input, lookup) do
@@ -1099,6 +1129,63 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end)
   end
 
+  # The triples of the updates that have no lookup row but whose create's
+  # journal event links a posted or archived transaction. The lookup row is
+  # deleted when a transaction leaves `:pending`, and a transaction created
+  # as posted never has one, so "no row" alone cannot tell a final
+  # transaction from a create that never existed.
+  #
+  # One SELECT for the whole batch, and none when every update has a lookup
+  # row. A replayed update is left out: its key refuses it first.
+  # `MapSet.new/1` is called once, as in `load_existing_keys/2`.
+  @spec load_finalized_triples(
+          [command_input()],
+          %{{Ecto.UUID.t(), String.t(), String.t()} => PendingTransactionLookup.t()},
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          Ecto.Repo.t()
+        ) :: MapSet.t({Ecto.UUID.t(), String.t(), String.t()})
+  defp load_finalized_triples(updates, lookups_by_triple, existing_keys, repo) do
+    updates
+    |> Enum.map(& &1.command)
+    |> Enum.reject(&MapSet.member?(existing_keys, idempotency_key(&1)))
+    |> Enum.map(&triple_for/1)
+    |> Enum.reject(&Map.has_key?(lookups_by_triple, &1))
+    |> Enum.uniq()
+    |> select_finalized_triples(repo)
+    |> MapSet.new()
+  end
+
+  # No update without a lookup row, no query. The filter matches the
+  # expression index `idx_journal_events_create_transaction_triple_expr`.
+  @spec select_finalized_triples([{Ecto.UUID.t(), String.t(), String.t()}], Ecto.Repo.t()) ::
+          [{Ecto.UUID.t(), String.t(), String.t()}]
+  defp select_finalized_triples([], _repo), do: []
+
+  defp select_finalized_triples(triples, repo) do
+    where_clause =
+      Enum.reduce(triples, false, fn {iid, src, sidempk}, acc ->
+        dynamic(
+          [je],
+          (je.instance_id == ^iid and
+             fragment("(?->>'action') = 'create_transaction'", je.command_map) and
+             fragment("(?->>'source') = ?", je.command_map, ^src) and
+             fragment("(?->>'source_idempk') = ?", je.command_map, ^sidempk)) or ^acc
+        )
+      end)
+
+    repo.all(
+      from(je in JournalEvent,
+        prefix: ^@schema_prefix,
+        join: t in assoc(je, :transaction),
+        where: ^where_clause,
+        where: t.status in [:posted, :archived],
+        select:
+          {je.instance_id, fragment("?->>'source'", je.command_map),
+           fragment("?->>'source_idempk'", je.command_map)}
+      )
+    )
+  end
+
   # An update whose create command exists but is neither processed nor
   # dead-lettered waits for it. A missing lookup row or create command, or
   # a settled create, passes on to the key check.
@@ -1114,6 +1201,15 @@ defmodule DoubleEntryLedger.BatchProcessor do
   defp refuse_replay(cmd, existing_keys) do
     if MapSet.member?(existing_keys, idempotency_key(cmd)),
       do: {:error, :idempotency_violation},
+      else: :ok
+  end
+
+  # The update has no lookup row, but its transaction exists and is posted
+  # or archived: it is final, so the update is rejected, not "create not
+  # found".
+  defp refuse_finalized(cmd, finalized_triples) do
+    if MapSet.member?(finalized_triples, triple_for(cmd)),
+      do: {:error, :transaction_not_pending},
       else: :ok
   end
 
