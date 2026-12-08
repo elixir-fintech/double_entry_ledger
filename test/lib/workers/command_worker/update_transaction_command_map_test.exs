@@ -273,6 +273,55 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
     end
   end
 
+  # Another writer posts the transaction between this update's read and its
+  # write. The update's guarded write then matches no pending row, the
+  # attempt is retried as stale, and the retry finds the transaction final.
+  #
+  # The sandbox has one connection, so the other writer's post is played
+  # twice. Inside the first attempt it only flips the transaction row, which
+  # leaves the account versions fresh, so nothing but the write-time guard
+  # can stop the update; the attempt's rollback undoes the flip. Before the
+  # retry it is posted for real. Without the guard the first attempt's write
+  # goes through and the run crashes on the next step, which the mock repo
+  # does not implement (`insert_all/3`).
+  describe "process/2 racing another writer" do
+    setup [:create_instance, :create_accounts, :verify_on_exit!]
+
+    test "an update of a transaction posted during its first attempt is rejected for its state",
+         ctx do
+      %{command: create_command} = new_create_transaction_command(ctx, :pending)
+      {:ok, transaction, _command} = CreateTransactionCommand.process(create_command)
+      winner = update_transaction_command_map(ctx, create_command, :posted)
+      loser = update_transaction_command_map(ctx, create_command, :posted)
+
+      DoubleEntryLedger.MockRepo
+      |> expect(:update, fn changeset ->
+        {1, _} =
+          Repo.update_all(from(t in Transaction, where: t.id == ^transaction.id),
+            set: [status: :posted]
+          )
+
+        Repo.update(changeset)
+      end)
+      |> expect(:transaction, fn multi -> Repo.transaction(multi) end)
+      |> expect(:transaction, fn multi ->
+        {:ok, _transaction, _command} = UpdateTransactionCommandMap.process(winner)
+        Repo.transaction(multi)
+      end)
+      |> stub(:update, &Repo.update/1)
+
+      assert {:error, %Changeset{} = changeset} =
+               UpdateTransactionCommandMap.process(loser, DoubleEntryLedger.MockRepo)
+
+      assert %{payload: %{status: ["cannot update when in :posted state"]}} =
+               error_messages(changeset)
+
+      # Posted once, by the other writer, for the 50 the fixture update carries.
+      assert return_posted_balances(ctx) == [50, 50]
+      assert return_pending_balances(ctx) == [0, 0]
+    end
+  end
+
   # A posted or archived transaction is final. An update of one is rejected
   # like any other invalid update on this path: the caller gets the
   # transaction's status error on the payload, and nothing is saved.

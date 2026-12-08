@@ -367,9 +367,27 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
 
   # A posted or archived transaction has no transition left: its changeset
   # only carries the status error, so the update fails as a validation error.
+  #
+  # A pending one is updated under a write-time guard, as in the batch
+  # writer's `WHERE t.status = 'pending'`: the UPDATE only matches a
+  # transaction that is still pending. One that another writer posted or
+  # archived since it was read matches no row and raises
+  # `Ecto.StaleEntryError`; the retry then reads it as final.
+  #
+  # `optimistic_lock/3` filters on the field's value, so it is built on the
+  # struct, which is still `:pending`, and not on the changeset, which
+  # already carries the new status. Its incrementer writes that new status.
+  # For an edit that stays pending this is a same-value write, and it is
+  # needed: Ecto skips the UPDATE of a row without field changes, and the
+  # guard with it.
   @spec update_changeset(Transaction.t(), map()) :: Ecto.Changeset.t()
   defp update_changeset(%{status: :pending} = transaction, attrs) do
-    Transaction.changeset(transaction, attrs, update_transition(transaction, attrs))
+    changeset = Transaction.changeset(transaction, attrs, update_transition(transaction, attrs))
+    new_status = Ecto.Changeset.get_field(changeset, :status)
+
+    transaction
+    |> Ecto.Changeset.optimistic_lock(:status, fn :pending -> new_status end)
+    |> Ecto.Changeset.merge(changeset)
   end
 
   defp update_changeset(transaction, attrs),

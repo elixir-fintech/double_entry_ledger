@@ -463,6 +463,59 @@ defmodule DoubleEntryLedger.UpdateTransactionCommandTest do
     end
   end
 
+  # Another writer posts the transaction between this update's read and its
+  # write. The update's guarded write then matches no pending row, the
+  # attempt is retried as stale, and the retry finds the transaction final.
+  #
+  # The sandbox has one connection, so the other writer's post is played
+  # twice. Inside the first attempt it only flips the transaction row, which
+  # leaves the account versions fresh, so nothing but the write-time guard
+  # can stop the update; the attempt's rollback undoes the flip. Before the
+  # retry it is posted for real. Without the guard the first attempt's write
+  # goes through and the run crashes on the next step, which the mock repo
+  # does not implement (`insert_all/3`).
+  describe "process/2 racing another writer" do
+    setup [:create_instance, :create_accounts, :verify_on_exit!]
+
+    test "an update of a transaction posted during its first attempt is dead-lettered for its state",
+         %{instance: inst} = ctx do
+      %{command: pending_command} = new_create_transaction_command(ctx, :pending)
+
+      {:ok, transaction, %{command_map: %{source: s, source_idempk: s_id}}} =
+        CreateTransactionCommand.process(pending_command)
+
+      {:ok, winner} = new_update_transaction_command(s, s_id, inst.address, :posted)
+      {:ok, loser} = new_update_transaction_command(s, s_id, inst.address, :posted)
+
+      DoubleEntryLedger.MockRepo
+      |> expect(:update, fn changeset ->
+        {1, _} =
+          Repo.update_all(from(t in Transaction, where: t.id == ^transaction.id),
+            set: [status: :posted]
+          )
+
+        Repo.update(changeset)
+      end)
+      |> expect(:transaction, fn multi -> Repo.transaction(multi) end)
+      |> expect(:transaction, fn multi ->
+        {:ok, _transaction, _command} = UpdateTransactionCommand.process(winner)
+        Repo.transaction(multi)
+      end)
+      |> stub(:update, &Repo.update/1)
+      |> stub(:update!, &Repo.update!/1)
+      |> stub(:transaction, &Repo.transaction/1)
+
+      assert {:error, %Command{command_queue_item: cqi}} =
+               UpdateTransactionCommand.process(loser, DoubleEntryLedger.MockRepo)
+
+      assert cqi.status == :dead_letter
+      assert [error | _] = cqi.errors
+      assert error.message =~ "cannot update when in :posted state"
+      assert return_posted_balances(ctx) == [100, 100]
+      assert return_pending_balances(ctx) == [0, 0]
+    end
+  end
+
   defp shared_command_asserts(transaction, processed_command, pending_transaction) do
     assert processed_command.command_queue_item.status == :processed
 
