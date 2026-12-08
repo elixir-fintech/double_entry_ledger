@@ -6,6 +6,51 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: **batched processing ignored idempotency keys, so a re-sent command
+  could be applied twice.** This affects 0.5.0 and 0.6.0 with `batch_enabled:
+  true`; per-command processing was not affected. The batch neither wrote nor
+  read keys, so whenever it processed the original command or the re-send:
+  - a re-sent `create_transaction` (same `source` and `source_idempk`) created
+    a second transaction. A re-send was still refused at enqueue while the
+    original transaction was pending, but not when it was created as posted
+    or had since been posted or archived.
+  - a re-sent `update_transaction` (same `update_idempk`) that left the
+    transaction pending was applied again, overwriting any later edit.
+
+  The batch now writes each key in the same database transaction as its
+  command and refuses a command whose key exists. A refused re-send is
+  dead-lettered at once on both paths, instead of being retried first.
+
+  To check for affected data, look for a create key with more than one
+  transaction and for an update key applied more than once (replace
+  `double_entry_ledger` with your `:schema_prefix`):
+
+  ```sql
+  SELECT instance_id,
+         command_map->>'source' AS source,
+         command_map->>'source_idempk' AS source_idempk,
+         count(DISTINCT transaction_id) AS transactions
+  FROM double_entry_ledger.journal_events
+  WHERE command_map->>'action' = 'create_transaction'
+  GROUP BY instance_id, source, source_idempk
+  HAVING count(DISTINCT transaction_id) > 1;
+
+  SELECT instance_id,
+         command_map->>'source' AS source,
+         command_map->>'source_idempk' AS source_idempk,
+         command_map->>'update_idempk' AS update_idempk,
+         count(*) AS times_applied
+  FROM double_entry_ledger.journal_events
+  WHERE command_map->>'action' = 'update_transaction'
+  GROUP BY instance_id, source, source_idempk, update_idempk
+  HAVING count(*) > 1;
+  ```
+
+  Upgrading repairs nothing and adds no keys for the past: a command the
+  batch processed on 0.5.0 or 0.6.0 still has no key, so its first re-send
+  after the upgrade is applied once more. Reverse a duplicate transaction
+  with a correcting transaction, and do not re-send commands from before the
+  upgrade.
 - Fixed: `Instance.validate_account_balances/1` summed debits and credits
   across all currencies, so a surplus in one currency could hide a shortfall
   in another. It now checks each currency on its own. **Breaking:** it and
