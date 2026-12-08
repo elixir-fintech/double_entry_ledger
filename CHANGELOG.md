@@ -51,6 +51,38 @@ project follows [Semantic Versioning](https://semver.org/).
   after the upgrade is applied once more. Reverse a duplicate transaction
   with a correcting transaction, and do not re-send commands from before the
   upgrade.
+- Fixed: an `update_transaction` processed before its `create_transaction`
+  took its idempotency key while it waited, so its own retry was refused as
+  an idempotency violation and the update ended up dead-lettered. The key is
+  now taken once the create is settled, and the update is processed after
+  the create completes.
+- Fixed: an update of a posted or archived transaction was reported as
+  "create Command not found". `CommandApi.process_from_params` now returns
+  `{:error, changeset}` with the payload's `:status` error `cannot update when
+  in :posted state` (or `:archived`) and saves nothing. A queued update is
+  dead-lettered at once with that reason (`:transaction_not_pending` in
+  batched processing, which used to retry it) and takes no idempotency key.
+- Fixed: an update that moves an entry to another account raised a
+  `BadMapError`. It now returns a changeset with `cannot change the account of
+  an entry` on that payload entry's `:account_id`.
+- Fixed: an update that changes the number of entries returned a changeset
+  with no errors. The payload now carries the `:entry_count` error `cannot
+  change number of entries`.
+- Fixed: the entry errors of a rejected transaction could be reported on the
+  wrong payload entry when the entries were sent in another order than the
+  accounts were loaded (creates) or the entries were stored (updates). Each
+  error now sits on the payload entry that caused it.
+- Changed: a queued command whose payload cannot be mapped to a transaction,
+  for example because it names an unknown account, is dead-lettered at once by
+  batched processing instead of being retried, as per-command processing
+  already did. On both paths it now keeps its idempotency key, so a re-send
+  is refused: send the corrected command with a fresh `source_idempk`
+  (create) or `update_idempk` (update). `CommandApi.process_from_params` is
+  unchanged; it returns a changeset and saves nothing.
+- `BatchProcessor.failure_reason/0` now lists every reason a batch reports,
+  including the new `:idempotency_violation` and `{:duplicate_in_batch,
+  command_id}`. The latter marks a copy of a command that is earlier in the
+  same batch; the copy waits and is refused once the original has committed.
 - Fixed: `Instance.validate_account_balances/1` summed debits and credits
   across all currencies, so a surplus in one currency could hide a shortfall
   in another. It now checks each currency on its own. **Breaking:** it and
