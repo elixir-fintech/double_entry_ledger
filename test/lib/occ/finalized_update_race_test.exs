@@ -39,8 +39,6 @@ defmodule DoubleEntryLedger.Occ.FinalizedUpdateRaceTest do
 
   @moduletag :capture_log
 
-  @prefix DoubleEntryLedger.Config.schema_prefix()
-
   test "an update waiting on another writer's post is rejected for its state once that commits" do
     %{transaction: transaction, create: create} = ctx = committed_pending_transaction()
     update = update_transaction_command_map(ctx, %{command_map: create}, :posted)
@@ -79,38 +77,6 @@ defmodule DoubleEntryLedger.Occ.FinalizedUpdateRaceTest do
 
       Map.merge(ctx, %{transaction: transaction, create: create})
     end)
-  end
-
-  # The other writer: posts the transaction and deletes its lookup row in a
-  # transaction left open, so the probe session holds both row locks. The
-  # rollback is an `on_exit`, so the locks are also released when the test
-  # fails; after the test's own commit it is a no-op.
-  defp post_without_commit(probe, transaction_id) do
-    Process.unlink(probe)
-
-    on_exit(fn ->
-      rollback_probe(probe)
-      GenServer.stop(probe)
-    end)
-
-    dumped = Ecto.UUID.dump!(transaction_id)
-    Postgrex.query!(probe, "BEGIN", [])
-
-    %Postgrex.Result{num_rows: 1} =
-      Postgrex.query!(
-        probe,
-        "UPDATE #{@prefix}.transactions SET status = 'posted' WHERE id = $1",
-        [dumped]
-      )
-
-    %Postgrex.Result{num_rows: 1} =
-      Postgrex.query!(
-        probe,
-        "DELETE FROM #{@prefix}.pending_transaction_lookup WHERE transaction_id = $1",
-        [dumped]
-      )
-
-    :ok
   end
 
   # Posted, pending and available balances of every account, as committed.

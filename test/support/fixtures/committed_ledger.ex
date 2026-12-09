@@ -8,10 +8,14 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
   they are deleted again in an `on_exit`, and the sweep in `test_helper.exs`
   heals a run aborted before that.
   """
+  import ExUnit.Assertions, only: [assert: 1, assert_receive: 2]
   import ExUnit.Callbacks, only: [on_exit: 1]
-  import DoubleEntryLedger.LeaseFixtures, only: [probe_connection: 0]
+  import DoubleEntryLedger.AccountFixtures, only: [create_accounts: 1]
+  import DoubleEntryLedger.InstanceFixtures, only: [instance_fixture: 1]
+  import DoubleEntryLedger.LeaseFixtures, only: [probe_connection: 0, rollback_probe: 1]
 
   alias DoubleEntryLedger.Repo
+  alias Ecto.Adapters.SQL.Sandbox
 
   @prefix DoubleEntryLedger.Config.schema_prefix()
 
@@ -24,6 +28,97 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
     address = "race:" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
     on_exit(fn -> delete_committed_ledger(address) end)
     address
+  end
+
+  @doc """
+  A ledger with four accounts (`AccountFixtures.create_accounts/1`) at a fresh
+  `committed_ledger_address/0`, committed outside the sandbox so that other
+  connections see it.
+  """
+  def committed_ledger do
+    address = committed_ledger_address()
+
+    Sandbox.unboxed_run(Repo, fn ->
+      create_accounts(%{instance: instance_fixture(address: address)})
+    end)
+  end
+
+  @doc "Runs `fun` in a task on a real connection of its own, outside the sandbox."
+  def run_unboxed(fun) do
+    Task.async(fn -> Sandbox.unboxed_run(Repo, fun) end)
+  end
+
+  @doc """
+  The other writer, as the library: runs `process` (a create returning
+  `{:ok, transaction, command}`) on a connection of its own, inside an outer
+  transaction left open until `commit_create/1`, so that session holds the row
+  locks the create took. Returns the task once the create is done. When the
+  test fails first, the task dies with the test process and its connection
+  rolls back.
+  """
+  def create_without_commit(process) do
+    test = self()
+
+    task =
+      run_unboxed(fn ->
+        Repo.transaction(fn ->
+          {:ok, _transaction, _command} = process.()
+          send(test, {:created, self()})
+
+          receive do
+            :commit -> :ok
+          end
+        end)
+      end)
+
+    pid = task.pid
+    assert_receive {:created, ^pid}, 5_000
+    task
+  end
+
+  @doc "Commits the outer transaction of `create_without_commit/1`."
+  def commit_create(task) do
+    send(task.pid, :commit)
+    assert {:ok, :ok} = Task.await(task, 5_000)
+  end
+
+  @doc """
+  The other writer, as raw SQL on `probe` (a `LeaseFixtures.probe_connection/0`):
+  posts the transaction and deletes its lookup row in a transaction left open,
+  so the probe session holds both row locks. It does not touch the accounts,
+  so their versions stay current. Commit with `LeaseFixtures.commit_probe/1`.
+
+  The probe is unlinked and rolled back in an `on_exit`: ExUnit ends the test
+  process with `:shutdown`, which would take a linked probe down with it, and
+  the explicit rollback releases the locks before the ledger is deleted. After
+  the test's own commit it is a no-op.
+  """
+  def post_without_commit(probe, transaction_id) do
+    Process.unlink(probe)
+
+    on_exit(fn ->
+      rollback_probe(probe)
+      GenServer.stop(probe)
+    end)
+
+    dumped = Ecto.UUID.dump!(transaction_id)
+    Postgrex.query!(probe, "BEGIN", [])
+
+    %Postgrex.Result{num_rows: 1} =
+      Postgrex.query!(
+        probe,
+        "UPDATE #{@prefix}.transactions SET status = 'posted' WHERE id = $1",
+        [dumped]
+      )
+
+    %Postgrex.Result{num_rows: 1} =
+      Postgrex.query!(
+        probe,
+        "DELETE FROM #{@prefix}.pending_transaction_lookup WHERE transaction_id = $1",
+        [dumped]
+      )
+
+    :ok
   end
 
   @doc """
@@ -58,6 +153,13 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
   @doc """
   Polls until a session is waiting for a lock in an UPDATE of `table`: a
   writer has reached its write and is blocked by another session's row lock.
+  See `await_blocked_query/2`.
+  """
+  def await_blocked_update(table),
+    do: await_blocked_query(~s(UPDATE "#{@prefix}"."#{table}"%))
+
+  @doc """
+  Polls until a session whose query is `LIKE pattern` is waiting for a lock.
   Returns `:ok`, or `:timeout` after about five seconds.
 
   `Repo` is the sandbox connection, which stays in one transaction, and
@@ -65,26 +167,29 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
   until it ends. Each poll clears that snapshot first; without it every poll
   would see the sessions as they were at the first one.
   """
-  def await_blocked_update(table, attempts \\ 250)
-  def await_blocked_update(_table, 0), do: :timeout
+  def await_blocked_query(pattern, attempts \\ 250)
+  def await_blocked_query(_pattern, 0), do: :timeout
 
-  def await_blocked_update(table, attempts) do
+  def await_blocked_query(pattern, attempts) do
     Repo.query!("SELECT pg_stat_clear_snapshot()")
 
     %{rows: [[blocked]]} =
-      Repo.query!("""
-      SELECT count(*)
-      FROM pg_stat_activity
-      WHERE datname = current_database()
-        AND wait_event_type = 'Lock'
-        AND query LIKE 'UPDATE "#{@prefix}"."#{table}"%'
-      """)
+      Repo.query!(
+        """
+        SELECT count(*)
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query LIKE $1
+        """,
+        [pattern]
+      )
 
     if blocked > 0 do
       :ok
     else
       Process.sleep(20)
-      await_blocked_update(table, attempts - 1)
+      await_blocked_query(pattern, attempts - 1)
     end
   end
 

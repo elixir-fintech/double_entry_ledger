@@ -19,12 +19,7 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
   """
   use DoubleEntryLedger.RepoCase, async: false
 
-  import DoubleEntryLedger.{
-    AccountFixtures,
-    CommandFixtures,
-    CommittedLedgerFixtures,
-    InstanceFixtures
-  }
+  import DoubleEntryLedger.{CommandFixtures, CommittedLedgerFixtures}
 
   alias DoubleEntryLedger.Account
   alias DoubleEntryLedger.Command.TransactionData
@@ -87,16 +82,6 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
     assert lock_versions(ctx) == Enum.map(versions, &(&1 + 2))
   end
 
-  # A ledger with four accounts, committed outside the sandbox so that other
-  # connections see it.
-  defp committed_ledger do
-    address = committed_ledger_address()
-
-    Sandbox.unboxed_run(Repo, fn ->
-      create_accounts(%{instance: instance_fixture(address: address)})
-    end)
-  end
-
   # A posted create of 100 on the first two accounts.
   defp command_map(ctx, source_idempk) do
     %{create_transaction_command_map(ctx, :posted) | source_idempk: source_idempk}
@@ -125,39 +110,6 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
     previous = Application.get_env(:double_entry_ledger, :insert_path, :legacy)
     Application.put_env(:double_entry_ledger, :insert_path, path)
     on_exit(fn -> Application.put_env(:double_entry_ledger, :insert_path, previous) end)
-  end
-
-  defp run_unboxed(fun) do
-    Task.async(fn -> Sandbox.unboxed_run(Repo, fun) end)
-  end
-
-  # The other writer: a real create (`process`) on a connection of its own,
-  # inside an outer transaction left open until `commit_create/1`, so that
-  # session holds the row locks of the accounts it changed. Returns once the
-  # create is done. When the test fails first, the task dies with the test
-  # process and its connection rolls back.
-  defp create_without_commit(process) do
-    test = self()
-
-    task =
-      run_unboxed(fn ->
-        Repo.transaction(fn ->
-          {:ok, _transaction, _command} = process.()
-          send(test, {:created, self()})
-
-          receive do
-            :commit -> :ok
-          end
-        end)
-      end)
-
-    assert_receive {:created, pid} when pid == task.pid, 5_000
-    task
-  end
-
-  defp commit_create(task) do
-    send(task.pid, :commit)
-    assert {:ok, :ok} = Task.await(task, 5_000)
   end
 
   defp attach_occ_retry_telemetry do
