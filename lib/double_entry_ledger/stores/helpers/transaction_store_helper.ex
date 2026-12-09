@@ -9,7 +9,10 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   ## Key Functionality
   * **Transaction Creation**: Build Ecto.Multi operations for creating new transactions
   * **Transaction Updates**: Build Ecto.Multi operations for updating existing transactions
-  * **Error Handling**: Manage potential errors such as `Ecto.StaleEntryError` during concurrent updates
+  * **Concurrency**: Lock the accounts' rows in id order before writing them
+    (`lock_accounts/1`), so concurrent writers on shared accounts wait for each
+    other instead of deadlocking; a version check that still fails raises
+    `Ecto.StaleEntryError`, which the builders turn into a step failure
   * **Status Transitions**: Handle transaction status changes with appropriate validations
   ## Usage Examples
   """
@@ -35,9 +38,11 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   Builds an `Ecto.Multi` to create a new transaction. This is used as a building block for more complex
   operations.
 
-  It also handles the `Ecto.StaleEntryError` exception that can be raised when accounts associated
-  with the transaction have been updated in the meantime. In this case it returns an error tuple
-  which is then converted to an Ecto.Multi.failure() to be handled by the caller.
+  It locks the accounts of the transaction's entries (`lock_accounts/1`) before the entries read
+  them, so the balances it writes are the latest committed ones. The accounts' `lock_version`
+  check stays as a backstop against a writer that changes an account without taking that lock:
+  its `Ecto.StaleEntryError` is returned as an error tuple, which becomes an
+  `Ecto.Multi.failure()` for the caller to handle.
 
   ## Parameters
 
@@ -77,10 +82,11 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
 
   Behaviour-equivalent to `build_create/4` for the
   `:create_transaction` action: same validations (balanced per
-  currency, ≥2 entries, accounts on same ledger), same
-  optimistic-concurrency semantics (raises `Ecto.StaleEntryError` on
-  `lock_version` mismatch — the OCC retry handler in
-  `OCC.Processor.retry/5` matches it under step `:transaction`).
+  currency, ≥2 entries, accounts on same ledger) and same concurrency
+  handling. Its read of the accounts takes their row locks in id order,
+  as `lock_accounts/1` does, and the `lock_version` check stays as a
+  backstop (raises `Ecto.StaleEntryError` on a mismatch — the OCC retry
+  handler in `OCC.Processor.retry/5` matches it under step `:transaction`).
 
   Used by the `insert_all` config branch of
   `CreateTransactionCommand.build_transaction/4`. Only `:posted` and
@@ -346,9 +352,15 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   Builds an `Ecto.Multi` to update a transaction. This is used as a building block for more complex
   operations.
 
-  It also handles the `Ecto.StaleEntryError` exception that can be raised when accounts associated
-  with the transaction have been updated in the meantime. In this case it returns an error tuple
-  which is then converted to an Ecto.Multi.failure() to be handled by the caller.
+  It locks the accounts of the transaction's stored entries (`lock_accounts/1`) before reloading
+  the entries and accounts, so the balances it writes are the latest committed ones.
+
+  The transaction itself is not reloaded: it may have been posted or archived since the caller read
+  it. Its UPDATE therefore only matches a transaction that is still pending, and raises
+  `Ecto.StaleEntryError` otherwise; the accounts' `lock_version` check stays as a backstop against
+  a writer that changes an account without taking the lock. The error is returned as an error
+  tuple, which becomes an `Ecto.Multi.failure()` for the caller to handle; the OCC retry then reads
+  the transaction again.
 
   A transaction that is already `:posted` or `:archived` is not updated: the step fails with the
   changeset of `Transaction.finalized_changeset/2`, which carries the status error.

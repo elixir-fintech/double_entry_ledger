@@ -72,6 +72,30 @@ project follows [Semantic Versioning](https://semver.org/).
   wrong payload entry when the entries were sent in another order than the
   accounts were loaded (creates) or the entries were stored (updates). Each
   error now sits on the payload entry that caused it.
+- Fixed: an update of a pending transaction could still apply after another
+  writer posted or archived it, when the two ran at once (two
+  `CommandApi.process_from_params/2` calls, or one alongside the ledger's
+  queue). The update held the transaction as it was read, as `:pending`, and
+  only the accounts were version-checked. So a second post could post the
+  amounts once more (when other holds kept the accounts' pending balances high
+  enough), and an edit could turn a posted transaction back to pending. The
+  update now only writes a transaction that is still pending, and one
+  finalized in the meantime is refused like any update of a finalized
+  transaction (see above).
+- Fixed: two writers that shared accounts could deadlock, and PostgreSQL
+  aborted one of them with `40P01 deadlock_detected`. Each writer locked the
+  accounts in its own order: the order of the payload's entries, of the
+  stored entries, or of the batch's query plan. This happened when writers
+  ran at once (two `CommandApi.process_from_params/2` calls, or one alongside
+  the ledger's queue), for example two transactions listing the same two
+  accounts in opposite order. The aborted synchronous call raised
+  `Postgrex.Error`; an aborted queued command was retried, and an aborted
+  batch fell back to per-command processing. Every writer now takes the row
+  locks of its accounts in id order (`SELECT … ORDER BY id FOR NO KEY
+  UPDATE`) before it writes them. Concurrent writers on the same account now
+  wait for each other instead: per-command and synchronous processing read
+  the accounts after the lock, so they no longer retry on stale account
+  versions; a batch, which reads before its write transaction, still does.
 - Changed: a queued command whose payload cannot be mapped to a transaction,
   for example because it names an unknown account, is dead-lettered at once by
   batched processing instead of being retried, as per-command processing
