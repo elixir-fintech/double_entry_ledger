@@ -14,7 +14,7 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   ## Usage Examples
   """
 
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2, dynamic: 2]
 
   alias Ecto.Multi
 
@@ -56,6 +56,10 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
     multi
     |> Multi.run(step, fn _, _ ->
       try do
+        # Before the changeset: its entries read their accounts, and the
+        # cascade below updates them in payload order.
+        lock_accounts(entry_account_ids(transaction))
+
         Transaction.changeset(%Transaction{}, transaction)
         |> repo.insert()
       rescue
@@ -103,8 +107,17 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
        ) do
     account_ids = Enum.map(entries, & &1.account_id)
 
+    # The read takes the accounts' row locks in id order, as
+    # `lock_accounts/1` does, so the balances it returns stay current.
     accounts =
-      repo.all(from(a in Account, prefix: ^@schema_prefix, where: a.id in ^account_ids))
+      repo.all(
+        from(a in Account,
+          prefix: ^@schema_prefix,
+          where: a.id in ^account_ids,
+          order_by: a.id,
+          lock: "FOR NO KEY UPDATE"
+        )
+      )
 
     accounts_by_id = Map.new(accounts, &{&1.id, &1})
 
@@ -176,6 +189,64 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
 
     %{transaction | entries: entries}
   end
+
+  @doc """
+  Takes the row locks of the accounts `account_ids` in id order, inside the
+  caller's transaction, and returns their ids.
+
+  The lock is `FOR NO KEY UPDATE`, the one an UPDATE of the row takes anyway,
+  so it blocks other account writers but not inserts that only reference the
+  account (entries, balance history). PostgreSQL applies `ORDER BY` before the
+  locking clause, so the rows are locked in id order.
+
+  Every writer that changes several accounts takes their locks this way
+  before its first account write. Two writers that share accounts then lock
+  them in the same order and cannot deadlock; locking in payload order,
+  preload order or a query plan's row order can form a cycle, which
+  PostgreSQL breaks by aborting one writer with `40P01 deadlock_detected`.
+  A writer that reads the accounts after this lock also sees their latest
+  committed balances, so its version-checked UPDATE does not go stale.
+
+  It runs through the configured repo (`Repo.Proxy`), as the builders' other
+  reads do (`Repo.preload/3`, the entries' `Repo.get/2`), on the caller's
+  connection inside its transaction. The builders' `repo` argument stays the
+  write path, which is where tests inject failures.
+  """
+  @spec lock_accounts([Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def lock_accounts(account_ids) do
+    ids = Enum.uniq(account_ids)
+    lock_accounts_where(dynamic([a], a.id in ^ids))
+  end
+
+  # The accounts of a stored transaction's entries, locked as in
+  # `lock_accounts/1`.
+  defp lock_transaction_accounts(transaction_id) do
+    entry_accounts =
+      from(e in Entry,
+        prefix: ^@schema_prefix,
+        where: e.transaction_id == ^transaction_id,
+        select: e.account_id
+      )
+
+    lock_accounts_where(dynamic([a], a.id in subquery(entry_accounts)))
+  end
+
+  defp lock_accounts_where(condition) do
+    Repo.all(
+      from(a in Account,
+        prefix: ^@schema_prefix,
+        where: ^condition,
+        order_by: a.id,
+        lock: "FOR NO KEY UPDATE",
+        select: a.id
+      )
+    )
+  end
+
+  defp entry_account_ids(%{entries: entries}) when is_list(entries),
+    do: entries |> Enum.map(&Map.get(&1, :account_id)) |> Enum.reject(&is_nil/1)
+
+  defp entry_account_ids(_transaction), do: []
 
   # Issues one UPDATE per unique account, scoped by lock_version. A
   # row-count mismatch is mapped to Ecto.StaleEntryError so that the
@@ -304,7 +375,11 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
           is_struct(transaction_or_step, Transaction) -> transaction_or_step
           is_atom(transaction_or_step) -> Map.fetch!(changes, transaction_or_step)
         end
-        |> Repo.preload([entries: :account], force: true)
+
+      # Before the preload: the cascade below updates the accounts in the
+      # order the preload returns the entries.
+      lock_transaction_accounts(transaction.id)
+      transaction = Repo.preload(transaction, [entries: :account], force: true)
 
       try do
         transaction

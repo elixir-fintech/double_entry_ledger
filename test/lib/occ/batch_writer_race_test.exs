@@ -7,10 +7,16 @@ defmodule DoubleEntryLedger.Occ.BatchWriterRaceTest do
     * `updated_accounts`: `WHERE a.lock_version = u.old_lv`
     * `updated_transactions`: `WHERE t.status = 'pending'`
 
-  A batch whose statement waits on another writer's uncommitted change must
-  not apply over it once that commits: the filter drops the row, the count
-  comes up short, `Ecto.StaleEntryError` sends the batch round
+  A batch whose write waits on another writer's uncommitted change must not
+  apply over it once that commits: the filter drops the row, the count comes
+  up short, `Ecto.StaleEntryError` sends the batch round
   `BatchProcessor.run_batch/2`'s retry, and the retry reads afresh.
+
+  The batch reads its accounts before its write transaction, so the account
+  filter stays essential even though the write first takes the accounts' row
+  locks in id order (`TransactionStoreHelper.lock_accounts/1`): the batch
+  waits in that lock, but its balances were read before the other writer
+  committed.
 
   The batch runs on a real connection of its own outside the sandbox; the
   ledger and the commands are committed. For the account filter the other
@@ -46,7 +52,7 @@ defmodule DoubleEntryLedger.Occ.BatchWriterRaceTest do
 
     batch = run_unboxed(fn -> BatchProcessor.run_batch([batched]) end)
 
-    assert :ok = await_blocked_query("WITH %")
+    assert :ok = await_blocked_account_lock()
     commit_create(other)
 
     assert {:ok, %{successes: [%{command_id: command_id}], failures: []}} =

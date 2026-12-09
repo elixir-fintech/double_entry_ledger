@@ -116,7 +116,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
   alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.CommandQueue.{Lease, Scheduling}
-  alias DoubleEntryLedger.Stores.BatchTransactionStoreHelper
+  alias DoubleEntryLedger.Stores.{BatchTransactionStoreHelper, TransactionStoreHelper}
   alias DoubleEntryLedger.Workers.CommandWorker.TransactionCommandTransformer
 
   @schema_prefix DoubleEntryLedger.Config.schema_prefix()
@@ -858,6 +858,9 @@ defmodule DoubleEntryLedger.BatchProcessor do
   defp do_write(write_plan, repo, now, grant) do
     repo.transaction(fn ->
       lease_lock(grant, repo)
+      # Account row locks in id order, as every account writer takes them,
+      # so a batch cannot deadlock with another writer on the same accounts.
+      TransactionStoreHelper.lock_accounts(Map.keys(write_plan.merged_accounts))
       BatchTransactionStoreHelper.write_idempotency_keys(keys_to_take(write_plan), repo)
       BatchTransactionStoreHelper.write_successes(write_plan, repo, now)
       failures = BatchTransactionStoreHelper.write_failures(write_plan.failures, repo, now)

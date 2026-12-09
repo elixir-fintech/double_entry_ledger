@@ -1,21 +1,25 @@
 defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
   @moduledoc """
-  Real concurrency for the account version check: a writer whose account
-  UPDATE waits on another writer's uncommitted balance change must not
-  overwrite it once that commits, but retry on the new balance.
+  Real concurrency for account writers on the single-command paths: a create
+  whose accounts another writer holds must wait for it and then apply on the
+  new balance, without losing either change.
 
-  The check has two implementations, one per insert path:
+  Every account writer takes its accounts' row locks in id order before it
+  reads them (`TransactionStoreHelper.lock_accounts/1`; on the `:insert_all`
+  path the account read itself takes them). The second create therefore waits
+  in that lock and then reads the balances the first one committed, so its
+  version-checked UPDATE cannot go stale and no OCC retry happens.
 
-    * `:legacy` (the default, and always the command-map path): the account
-      changeset from `Account.update_balances/2` carries
-      `optimistic_lock(:lock_version)`.
-    * `:insert_all` (opt-in, queued commands only): `TransactionStoreHelper`
-      issues `UPDATE ... WHERE lock_version = old` itself.
+  The version checks stay as a backstop: on `:legacy` (the default, and always
+  the command-map path) `optimistic_lock(:lock_version)` in
+  `Account.update_balances/2`, on `:insert_all` (opt-in, queued commands only)
+  `WHERE lock_version = old` in `TransactionStoreHelper`. The batch writer
+  reads before its write transaction and still relies on its own check
+  (`BatchWriterRaceTest`).
 
   Both writers are the library itself, each on a real connection of its own
   outside the sandbox. The first create runs inside an outer transaction that
-  stays open, so its session holds the account row locks the create took; the
-  second create then blocks on them in its account UPDATE.
+  stays open, so its session holds the account row locks the create took.
   """
   use DoubleEntryLedger.RepoCase, async: false
 
@@ -34,7 +38,7 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
 
   @moduletag :capture_log
 
-  test "a create waiting on another writer's balance change retries on the new balance" do
+  test "a create waiting on another writer's balance change applies on the new balance" do
     ctx = committed_ledger()
     versions = lock_versions(ctx)
     attach_occ_retry_telemetry()
@@ -49,18 +53,17 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
         CreateTransactionCommandMap.process(command_map(ctx, "second"))
       end)
 
-    assert :ok = await_blocked_update("accounts")
+    assert :ok = await_blocked_account_lock()
     commit_create(first)
 
     assert {:ok, _transaction, _command} = Task.await(waiting, 15_000)
-    assert_received {:occ_retry, "second"}
     refute_received {:occ_retry, _}
 
     assert balances(ctx) == [{200, 0, 200}, {200, 0, 200}]
     assert lock_versions(ctx) == Enum.map(versions, &(&1 + 2))
   end
 
-  test "on the insert_all path, a queued create waiting on another writer's balance change retries on the new balance" do
+  test "on the insert_all path, a queued create waiting on another writer's balance change applies on the new balance" do
     use_insert_path(:insert_all)
     ctx = committed_ledger()
     first_command = stored_create(ctx, "first")
@@ -71,11 +74,10 @@ defmodule DoubleEntryLedger.Occ.AccountVersionRaceTest do
     first = create_without_commit(fn -> CreateTransactionCommand.process(first_command) end)
     waiting = run_unboxed(fn -> CreateTransactionCommand.process(second_command) end)
 
-    assert :ok = await_blocked_update("accounts")
+    assert :ok = await_blocked_account_lock()
     commit_create(first)
 
     assert {:ok, _transaction, _command} = Task.await(waiting, 15_000)
-    assert_received {:occ_retry, "second"}
     refute_received {:occ_retry, _}
 
     assert balances(ctx) == [{200, 0, 200}, {200, 0, 200}]

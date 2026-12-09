@@ -159,6 +159,14 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
     do: await_blocked_query(~s(UPDATE "#{@prefix}"."#{table}"%))
 
   @doc """
+  Polls until a session is waiting in the account row locks every account
+  writer takes first (`TransactionStoreHelper.lock_accounts/1`, or the locking
+  account read of the `:insert_all` path). See `await_blocked_query/2`.
+  """
+  def await_blocked_account_lock,
+    do: await_blocked_query(~s(SELECT %FROM "#{@prefix}"."accounts" AS a0 %FOR NO KEY UPDATE))
+
+  @doc """
   Polls until a session whose query is `LIKE pattern` is waiting for a lock.
   Returns `:ok`, or `:timeout` after about five seconds.
 
