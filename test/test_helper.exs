@@ -28,12 +28,13 @@ end
 
 Ecto.Adapters.SQL.Sandbox.mode(DoubleEntryLedger.Repo, :manual)
 
-# `DoubleEntryLedger.LeaseFixtures.committed_lease/3` creates instances OUTSIDE
-# the sandbox so a second connection can contend for a lease row lock, and
-# deletes them in an `on_exit`. A run aborted between those two points would
-# otherwise leave rows that every later test can see. Sweeping before and after
-# the suite is idempotent and self-healing in both directions, so a leak from an
-# aborted run cannot poison the next one.
+# `DoubleEntryLedger.LeaseFixtures.committed_lease/3` and
+# `finalized_update_race_test.exs` create instances OUTSIDE the sandbox so a
+# second connection can contend for a row lock, and delete them in an `on_exit`.
+# A run aborted between those two points would otherwise leave rows that every
+# later test can see. Sweeping before and after the suite is idempotent and
+# self-healing in both directions, so a leak from an aborted run cannot poison
+# the next one.
 #
 # A plain Postgrex connection, not `Repo`: the sandbox is in :manual mode here,
 # so `Repo` has no connection checked out, and the delete has to commit anyway.
@@ -55,25 +56,31 @@ defmodule DoubleEntryLedger.LeaseProbeSweep do
 
     Postgrex.query!(conn, "SET lock_timeout = '5s'", [])
 
-    # Commands first: `commands.instance_id` is `on_delete: :nothing`, so one
-    # leaked `LeaseFixtures.committed_command/2` row would make the instance
-    # DELETE below raise a foreign key violation HERE, at load time, and the
-    # whole suite would fail to start. Queue items cascade from commands.
-    Postgrex.query!(
-      conn,
-      """
-      DELETE FROM #{@prefix}.commands
-      WHERE instance_id IN (
-        SELECT id FROM #{@prefix}.instances WHERE address LIKE 'lease:probe:%'
-      )
-      """,
-      []
-    )
+    # Children first: no foreign key to an instance, account, transaction or
+    # entry cascades (only leases, and queue items from commands), so one leaked
+    # child row would make a later DELETE raise a foreign key violation HERE, at
+    # load time, and the whole suite would fail to start. Lease probes leave only
+    # commands; `finalized_update_race_test.exs` leaves a whole `race:` ledger.
+    instances =
+      "(SELECT id FROM #{@prefix}.instances " <>
+        "WHERE address LIKE 'lease:probe:%' OR address LIKE 'race:%')"
 
-    Postgrex.query!(
-      conn,
-      "DELETE FROM #{@prefix}.instances WHERE address LIKE 'lease:probe:%'",
-      []
+    accounts = "(SELECT id FROM #{@prefix}.accounts WHERE instance_id IN #{instances})"
+    transactions = "(SELECT id FROM #{@prefix}.transactions WHERE instance_id IN #{instances})"
+
+    Enum.each(
+      [
+        "pending_transaction_lookup WHERE instance_id IN #{instances}",
+        "balance_history_entries WHERE account_id IN #{accounts}",
+        "journal_events WHERE instance_id IN #{instances}",
+        "entries WHERE transaction_id IN #{transactions}",
+        "idempotency_keys WHERE instance_id IN #{instances}",
+        "transactions WHERE instance_id IN #{instances}",
+        "commands WHERE instance_id IN #{instances}",
+        "accounts WHERE instance_id IN #{instances}",
+        "instances WHERE id IN #{instances}"
+      ],
+      &Postgrex.query!(conn, "DELETE FROM #{@prefix}." <> &1, [])
     )
 
     GenServer.stop(conn)
