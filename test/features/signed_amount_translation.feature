@@ -1,4 +1,3 @@
-@wip
 Feature: Signed amount translation
   Callers submit signed amounts rather than debits and credits: a
   positive amount adds value to the account, a negative amount removes
