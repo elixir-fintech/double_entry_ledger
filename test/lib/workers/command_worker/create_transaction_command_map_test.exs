@@ -102,7 +102,10 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommandMapTes
       {:error, changeset} =
         CreateTransactionCommandMap.process(command_map)
 
-      assert %Changeset{data: %TransactionCommandMap{}} = changeset
+      assert %Changeset{
+               data: %TransactionCommandMap{},
+               errors: [input_command_map: {"some_accounts_not_found", []}]
+             } = changeset
     end
   end
 

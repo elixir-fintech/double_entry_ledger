@@ -32,7 +32,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapTes
       assert {:error, %Changeset{} = changeset} =
                UpdateTransactionCommandMap.process(command_map)
 
-      assert {_msg, _} = changeset.errors[:input_command_map]
+      assert [input_command_map: {"no_accounts_found", []}] = changeset.errors
     end
 
     test "fails the same way the create path does for an unbuildable transaction map", ctx do

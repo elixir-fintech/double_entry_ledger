@@ -345,7 +345,10 @@ defmodule DoubleEntryLedger.Command.TransactionCommandMap do
   """
   @spec changeset(t() | map(), map()) :: Changeset.t(TransactionCommandMap.t())
   def changeset(command_map, attrs) do
-    case fetch_action(attrs) do
+    # Like the other fields, the action falls back to the struct's own when
+    # the attrs carry none: error paths rebuild a changeset from a stored
+    # command map with empty attrs.
+    case fetch_action(attrs) || Map.get(command_map, :action) do
       :update_transaction ->
         update_changeset(command_map, attrs)
         |> cast_embed(:payload, with: &TransactionData.update_command_changeset/2, required: true)

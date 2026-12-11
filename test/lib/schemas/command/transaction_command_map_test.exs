@@ -46,6 +46,25 @@ defmodule DoubleEntryLedger.Command.TransactionCommandMapTest do
                TransactionCommandMap.changeset(%TransactionCommandMap{}, attrs)
     end
 
+    # Error paths build their changeset from the stored command map with no
+    # new attrs, then add the real error; the struct's action must count.
+    test "changeset of a valid create command map with empty attrs takes the struct's action" do
+      {:ok, command_map} = TransactionCommandMap.create(command_map_attrs())
+
+      assert %Changeset{valid?: true, errors: []} =
+               TransactionCommandMap.changeset(command_map, %{})
+    end
+
+    test "changeset of a valid update command map with empty attrs takes the struct's action" do
+      {:ok, command_map} =
+        TransactionCommandMap.create(
+          command_map_attrs(%{action: "update_transaction", update_idempk: "upd-1"})
+        )
+
+      assert %Changeset{valid?: true, errors: []} =
+               TransactionCommandMap.changeset(command_map, %{})
+    end
+
     test "changeset invalid for update action without update_idempk" do
       attrs = command_map_attrs(%{action: "update_transaction"})
 

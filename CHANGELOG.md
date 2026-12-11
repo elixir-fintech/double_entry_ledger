@@ -96,6 +96,14 @@ project follows [Semantic Versioning](https://semver.org/).
   wait for each other instead: per-command and synchronous processing read
   the accounts after the lock, so they no longer retry on stale account
   versions; a batch, which reads before its write transaction, still does.
+- Fixed: some failed synchronous transaction commands returned a changeset
+  with a false `action: "invalid in this context"` error next to the real
+  one, and logged it in `changeset_errors`. This hit
+  `CommandApi.process_from_params/2` for an unknown account in either
+  `on_error` mode, and with `on_error: :fail` also for exhausted OCC retries
+  and for an update whose create is missing, unprocessed or dead-lettered.
+  Only the real error is returned now. Nothing stored was affected: these
+  failures roll back.
 - Changed: a queued command whose payload cannot be mapped to a transaction,
   for example because it names an unknown account, is dead-lettered at once by
   batched processing instead of being retried, as per-command processing
