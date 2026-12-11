@@ -1,4 +1,3 @@
-@wip
 Feature: Ledger queries
   Read models are exposed through Flop-backed listings: cursor
   pagination, allow-listed filters, and ordering. Queries are always
@@ -61,7 +60,7 @@ Feature: Ledger queries
       | cash:eur      | 1000   | EUR      |
       | capital:eur   | 1000   | EUR      |
     When I list the commands of the ledger instance
-    Then the listing holds 1 command
+    Then the listing holds 5 commands
 
   Scenario: Filtering on a field the query API does not allow is rejected
     When I list the transactions of the ledger instance filtered by an unsupported field

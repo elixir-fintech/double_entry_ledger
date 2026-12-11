@@ -67,6 +67,21 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
     |> Map.put(:command, command)
   end
 
+  # Filler transactions for listing scenarios: each moves a constant
+  # amount in the currency of `from`, and leaves `:transaction_key` and
+  # `:command` on the transaction created before them.
+  step "I create {int} more {atom} transactions between {string} and {string}",
+       %{args: [count, status, from, to]} = context do
+    %{currency: currency} = AccountStore.get_by_address(context.instance.address, from)
+
+    for _ <- 1..count do
+      {_key, params} = create_params(context, status, 100, to_string(currency), from, to)
+      {:ok, _transaction, _command} = CommandApi.process_from_params(params)
+    end
+
+    context
+  end
+
   step "I attempt to create a(n) {atom} transaction of {int} {word} between {string} and {string}",
        %{args: [status, amount, currency, from, to]} = context do
     {_key, params} = create_params(context, status, amount, currency, from, to)
