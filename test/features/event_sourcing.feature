@@ -1,4 +1,3 @@
-@wip
 Feature: Event sourcing and audit trail
   Commands are the write-ahead log; journal events are the append-only
   business record: the library only ever inserts them, never updates
@@ -68,7 +67,7 @@ Feature: Event sourcing and audit trail
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 90000  | EUR      |
-    Then the transaction is rejected
+    Then the transaction is rejected with an error containing "equal debit and credit"
     And the ledger instance has 2 journal events
 
   Scenario: Processing leaves the stored command untouched

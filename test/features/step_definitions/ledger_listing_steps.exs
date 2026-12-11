@@ -1,6 +1,7 @@
 defmodule DoubleEntryLedger.Features.StepDefinitions.LedgerListingSteps do
   @moduledoc """
-  Listing steps for instance_isolation.feature and ledger_queries.feature.
+  Listing steps for instance_isolation.feature, ledger_queries.feature
+  and event_sourcing.feature.
 
   Each `I list ...` step reads one page through the store's listing
   function and keeps its records as `:listing`, a plain list; the
@@ -22,8 +23,9 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.LedgerListingSteps do
 
   use Cucumber.StepDefinition
   import ExUnit.Assertions
+  import Ecto.Query, only: [from: 2]
 
-  alias DoubleEntryLedger.{Account, Transaction}
+  alias DoubleEntryLedger.{Account, Repo, Transaction}
 
   alias DoubleEntryLedger.Stores.{
     AccountStore,
@@ -97,6 +99,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.LedgerListingSteps do
     Map.put(context, :listing, events)
   end
 
+  step "I list the ledger instance's journal events", context do
+    Map.put(context, :listing, journal_events(context.instance))
+  end
+
   step "I list the commands of the ledger instance", context do
     {:ok, {commands, _meta}} = CommandStore.list_for_instance(context.instance)
     Map.put(context, :listing, commands)
@@ -152,9 +158,45 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.LedgerListingSteps do
   end
 
   step "the entries are ordered newest first", context do
-    inserted = Enum.map(context.listing, & &1.inserted_at)
-    assert inserted == Enum.sort(inserted, {:desc, DateTime})
-    assert inserted == Enum.uniq(inserted), "entries share an insertion time"
+    assert_newest_first(context.listing, "entries")
+    context
+  end
+
+  step "the events are ordered newest first", context do
+    assert_newest_first(context.listing, "events")
+    context
+  end
+
+  # "The transaction events" are those of the commands the scenario's
+  # `I create a ... transaction of ...` steps collected, in creation
+  # order; the listing must open with them, the latest first.
+  step "the first events are the transaction events, latest transaction first", context do
+    expected = context.transaction_commands |> Enum.map(& &1.id) |> Enum.reverse()
+    {events, _rest} = Enum.split(context.listing, length(expected))
+
+    assert Enum.map(events, & &1.command_id) == expected
+
+    assert Enum.map(events, & &1.command_map.action) ==
+             Enum.map(expected, fn _ -> :create_transaction end)
+
+    refute nil in Enum.map(events, & &1.transaction_id)
+    context
+  end
+
+  # The listing must close with one account-creation event per account
+  # of the instance, and hold no other account creation before them.
+  step "the account creations come last", context do
+    account_ids =
+      Repo.all(from(a in Account, where: a.instance_id == ^context.instance.id, select: a.id))
+
+    assert [_ | _] = account_ids, "the ledger instance has no accounts"
+    {earlier, last} = Enum.split(context.listing, -length(account_ids))
+
+    assert Enum.map(last, & &1.command_map.action) ==
+             Enum.map(account_ids, fn _ -> :create_account end)
+
+    assert Enum.sort(Enum.map(last, & &1.account_id)) == Enum.sort(account_ids)
+    refute :create_account in Enum.map(earlier, & &1.command_map.action)
     context
   end
 
@@ -178,6 +220,12 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.LedgerListingSteps do
     assert [_ | _] = owners, "the listing holds no accounts"
     assert Enum.uniq(owners) == [instance.id]
     context
+  end
+
+  defp assert_newest_first(listing, kind) do
+    inserted = Enum.map(listing, & &1.inserted_at)
+    assert inserted == Enum.sort(inserted, {:desc, DateTime})
+    assert inserted == Enum.uniq(inserted), "#{kind} share an insertion time"
   end
 
   defp list_transactions(context, params) do

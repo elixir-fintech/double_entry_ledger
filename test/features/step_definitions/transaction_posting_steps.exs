@@ -18,7 +18,9 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
   A created transaction's source and idempotency key are kept as
   `:transaction_key` and its command as `:command`, the same keys the
   entry-table steps in `AvailableBalancesSteps` set, so "the pending
-  transaction" steps work after either way of creating one.
+  transaction" steps work after either way of creating one. The
+  `I create a ... transaction of ...` step also collects its commands,
+  in creation order, as `:transaction_commands`.
   """
 
   use Cucumber.StepDefinition
@@ -65,6 +67,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
     context
     |> Map.put(:transaction_key, key)
     |> Map.put(:command, command)
+    |> Map.update(:transaction_commands, [command], &(&1 ++ [command]))
   end
 
   # Filler transactions for listing scenarios: each moves a constant
