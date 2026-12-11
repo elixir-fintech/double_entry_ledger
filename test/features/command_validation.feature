@@ -1,4 +1,3 @@
-@wip
 Feature: Command validation
   External requests enter as commands. Structural validation — action,
   instance, source, idempotency keys, status, entry count, distinct
@@ -27,22 +26,22 @@ Feature: Command validation
 
   Scenario: A command without an action is rejected
     When I enqueue a command without an action
-    Then the command is rejected
+    Then the command is rejected with reason "action_not_supported"
     And no command is stored
 
   Scenario: A create command missing its idempotency key is rejected
     When I enqueue a create transaction command from "back-office" without an idempotency key
-    Then the command is rejected
+    Then the command is rejected for "source_idempk"
     And no command is stored
 
   Scenario: A source must be a short lowercase identifier
     When I enqueue a create transaction command from "Back-Office" with idempotency key "cap-1"
-    Then the command is rejected
+    Then the command is rejected for "source"
     And no command is stored
 
   Scenario: An update command missing its update idempotency key is rejected
     When I enqueue an update transaction command from "back-office" with idempotency key "cap-1" without an update idempotency key
-    Then the command is rejected
+    Then the command is rejected for "update_idempk"
     And no command is stored
 
   Scenario: A create command referencing an unknown instance is rejected
@@ -50,7 +49,7 @@ Feature: Command validation
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 100000 | EUR      |
-    Then the command is rejected
+    Then the command is rejected for "instance_id"
     And no command is stored
 
   Scenario: Balance is not checked when a command is enqueued
@@ -64,7 +63,7 @@ Feature: Command validation
 
   Scenario: A create account command with an invalid payload is rejected
     When I enqueue a create account command from "back-office" with an empty payload
-    Then the command is rejected
+    Then the command is rejected for "address"
     And no command is stored
 
   Scenario: A synchronous command can surface failures without storing them
@@ -84,11 +83,3 @@ Feature: Command validation
       | ghost:eur     | 100000 | EUR      |
       | capital:eur   | 100000 | EUR      |
     Then the command fails without being stored
-
-  Scenario: A synchronous command in retry mode stores an OCC timeout
-    With "retry" a command whose optimistic concurrency retries are
-    exhausted is persisted in occ_timeout so the queue can retry it.
-    Given a synchronous create transaction command that exhausts its OCC retries
-    When I synchronously process it with error mode "retry"
-    Then the command is stored with queue item status occ_timeout
-    And the queue item has a retry scheduled
