@@ -42,6 +42,12 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
     Map.put(context, :transaction_result, CommandApi.process_from_params(params))
   end
 
+  step "I attempt to create a(n) {atom} transaction in the first ledger instance with entries:",
+       %{args: [status]} = context do
+    {_key, params} = create_params(%{context | instance: context.first_instance}, status)
+    Map.put(context, :transaction_result, CommandApi.process_from_params(params))
+  end
+
   step "I concurrently create {int} {atom} transactions with entries:",
        %{args: [count, status]} = context do
     results =

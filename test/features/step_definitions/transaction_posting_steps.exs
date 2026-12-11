@@ -1,6 +1,9 @@
 defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
   @moduledoc """
-  Step definitions for transaction_posting.feature.
+  Step definitions for transaction_posting.feature, plus the shared
+  instance, transaction and balance steps that other features reuse
+  (`a ledger instance`, `a second ledger instance`, the posted balance
+  checks).
 
   Instances come from `InstanceStore.create/1`, accounts from the
   steps in `AccountSetupSteps`, and transactions from
@@ -25,6 +28,16 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
     {:ok, instance} = InstanceStore.create(%{address: "cucumber:ledger"})
 
     Map.put(context, :instance, instance)
+  end
+
+  # The first instance stays reachable as `:first_instance`; account
+  # steps that follow create their accounts in the second one.
+  step "a second ledger instance", context do
+    {:ok, instance} = InstanceStore.create(%{address: "cucumber:other"})
+
+    context
+    |> Map.put(:first_instance, context.instance)
+    |> Map.put(:instance, instance)
   end
 
   step "I create a {word} transaction of {int} {word} between {string} and {string}",
@@ -57,6 +70,14 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
       end
 
     assert actual == expected
+    context
+  end
+
+  step "the posted balance of {string} in the first ledger instance is {int}",
+       %{args: [address, expected]} = context do
+    account = AccountStore.get_by_address(context.first_instance.address, address)
+    assert account != nil, "no account named #{inspect(address)}"
+    assert account.posted.amount == expected
     context
   end
 

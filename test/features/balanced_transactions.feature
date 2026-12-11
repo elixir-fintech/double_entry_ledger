@@ -1,4 +1,3 @@
-@wip
 Feature: Balanced transactions
   Every transaction must balance: the sum of its debits equals the sum
   of its credits, per currency. Entries must reference existing
@@ -35,7 +34,7 @@ Feature: Balanced transactions
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | ghost:eur     | 100000 | EUR      |
-    Then the transaction is rejected
+    Then the transaction is rejected with an error containing "some_accounts_not_found"
 
   Scenario: Each currency must balance on its own
     A transaction spanning several currencies is only valid when the
@@ -99,6 +98,6 @@ Feature: Balanced transactions
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 90000  | EUR      |
-    Then the transaction is rejected
+    Then the transaction is rejected with an error containing "equal debit and credit"
     And the ledger instance has 0 transactions
     And the ledger instance has 2 journal events
