@@ -1,5 +1,4 @@
 ExUnit.start(formatters: [ExUnit.CLIFormatter])
-ExUnit.configure(only_failures: true)
 
 # Feature files tagged @wip are executable specifications whose step
 # definitions have not been implemented yet. They are compiled only when
