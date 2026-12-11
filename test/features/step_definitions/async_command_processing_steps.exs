@@ -12,7 +12,9 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
 
   Processing does what `InstanceMonitor` does on discovery: acquire the
   ledger's lease, start an `InstanceProcessor` with the grant, and wait
-  for it to drain the queue, release the lease and stop normally.
+  for it to drain the queue, release the lease and stop normally. It
+  runs for `:instance` or, in the addressed variant, for the instance
+  with that address; either way only that instance's queue drains.
   """
 
   use Cucumber.StepDefinition
@@ -22,7 +24,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   alias DoubleEntryLedger.Apis.CommandApi
   alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Lease}
   alias DoubleEntryLedger.{CommandQueueItem, JournalEvent, Repo, Transaction}
-  alias DoubleEntryLedger.Stores.CommandStore
+  alias DoubleEntryLedger.Stores.{CommandStore, InstanceStore}
 
   step "I enqueue a create transaction command from {string} with idempotency key {string} with entries:",
        %{args: [source, idempk]} = context do
@@ -59,15 +61,13 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   end
 
   step "the command queue processes the ledger's commands", context do
-    instance_id = context.instance.id
+    process_queue(context.instance.id)
+    context
+  end
 
-    {:ok, grant, info} = Lease.acquire(instance_id, Lease.owner_id("cucumber"))
-    Lease.emit_acquisition_events(grant, info)
-
-    {:ok, pid} = InstanceProcessor.start_link(instance_id: instance_id, grant: grant)
-    ref = Process.monitor(pid)
-
-    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+  step "the command queue processes the commands of instance {string}",
+       %{args: [address]} = context do
+    process_queue(instance!(address).id)
     context
   end
 
@@ -85,6 +85,19 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
 
   step "the command's queue item status is {atom}", %{args: [status]} = context do
     assert reload_command(context).command_queue_item.status == status
+    context
+  end
+
+  step "both commands are processed", context do
+    assert [_, _] = commands = Enum.map(context.commands, &CommandStore.get_by_id(&1.id))
+    assert Enum.map(commands, & &1.command_queue_item.status) == [:processed, :processed]
+    context
+  end
+
+  step "the command of instance {string} is still pending", %{args: [address]} = context do
+    instance_id = instance!(address).id
+    assert [command] = Enum.filter(context.commands, &(&1.instance_id == instance_id))
+    assert CommandStore.get_by_id(command.id).command_queue_item.status == :pending
     context
   end
 
@@ -158,6 +171,22 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
     assert %Transaction{} = transaction = reload_command(context).transaction
     assert transaction.status == status
     context
+  end
+
+  defp process_queue(instance_id) do
+    {:ok, grant, info} = Lease.acquire(instance_id, Lease.owner_id("cucumber"))
+    Lease.emit_acquisition_events(grant, info)
+
+    {:ok, pid} = InstanceProcessor.start_link(instance_id: instance_id, grant: grant)
+    ref = Process.monitor(pid)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+  end
+
+  defp instance!(address) do
+    instance = InstanceStore.get_by_address(address)
+    assert instance != nil, "no ledger instance #{inspect(address)}"
+    instance
   end
 
   defp create_transaction_params(context, source, idempk, status) do

@@ -2,8 +2,11 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
   @moduledoc """
   Step definitions for transaction_posting.feature, plus the shared
   instance, transaction and balance steps that other features reuse
-  (`a ledger instance`, `a second ledger instance`, the posted balance
-  checks).
+  (`a ledger instance`, `a second ledger instance`, their addressed
+  variants, the posted balance checks).
+
+  `:instance` is always the most recently created instance, the one
+  account and transaction steps act on.
 
   Instances come from `InstanceStore.create/1`, accounts from the
   steps in `AccountSetupSteps`, and transactions from
@@ -34,6 +37,20 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
   # steps that follow create their accounts in the second one.
   step "a second ledger instance", context do
     {:ok, instance} = InstanceStore.create(%{address: "cucumber:other"})
+
+    context
+    |> Map.put(:first_instance, context.instance)
+    |> Map.put(:instance, instance)
+  end
+
+  step "a ledger instance {string}", %{args: [address]} = context do
+    {:ok, instance} = InstanceStore.create(%{address: address})
+
+    Map.put(context, :instance, instance)
+  end
+
+  step "a second ledger instance {string}", %{args: [address]} = context do
+    {:ok, instance} = InstanceStore.create(%{address: address})
 
     context
     |> Map.put(:first_instance, context.instance)
@@ -75,10 +92,20 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
 
   step "the posted balance of {string} in the first ledger instance is {int}",
        %{args: [address, expected]} = context do
-    account = AccountStore.get_by_address(context.first_instance.address, address)
-    assert account != nil, "no account named #{inspect(address)}"
-    assert account.posted.amount == expected
+    assert_posted_balance(context.first_instance.address, address, expected)
     context
+  end
+
+  step "the posted balance of {string} in instance {string} is {int}",
+       %{args: [address, instance_address, expected]} = context do
+    assert_posted_balance(instance_address, address, expected)
+    context
+  end
+
+  defp assert_posted_balance(instance_address, address, expected) do
+    account = AccountStore.get_by_address(instance_address, address)
+    assert account != nil, "no account #{inspect(address)} in #{inspect(instance_address)}"
+    assert account.posted.amount == expected
   end
 
   defp create_params(context, status, amount, currency, from, to) do
