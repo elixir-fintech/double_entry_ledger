@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: a queued command whose worker task crashed (any raised exception)
+  was rescheduled or dead-lettered without emitting
+  `[:double_entry_ledger, :command, :retry]` or
+  `[:double_entry_ledger, :command, :dead_letter]`, so those failures were
+  invisible to telemetry. A regression in 0.6.0; the events now fire once the
+  crash cleanup has committed, as on the worker's own failure path.
 - Fixed: deleting an instance raised `Ecto.ConstraintError` instead of
   returning `{:error, changeset}` when the first reference Postgres found
   was a journal event, idempotency key, queue item or pending transaction

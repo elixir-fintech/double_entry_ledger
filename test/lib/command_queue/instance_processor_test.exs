@@ -571,6 +571,53 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
       updated = CommandStore.get_by_id(command.id)
       assert updated.command_queue_item.status == :dead_letter
     end
+
+    # A crash is a failure like any other: the retry it schedules must be
+    # reported the way `Scheduling.schedule_retry_with_reason/4` reports one.
+    test "emits retry telemetry when a worker crash schedules a retry", %{
+      instance: instance,
+      command: command
+    } do
+      command_id = command.id
+      retried = attach_telemetry([:double_entry_ledger, :command, :retry])
+
+      DoubleEntryLedger.MockCommandWorker
+      |> stub(:process_command_with_id, fn id, grant ->
+        {:ok, _claimed} = Scheduling.claim_command_for_processing(id, grant)
+        raise "crash to retry"
+      end)
+
+      {_pid, ref} = start_processor(instance.id)
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+
+      assert_receive {:telemetry_event, ^retried, _, _,
+                      %{command_id: ^command_id, status: :failed}}
+    end
+
+    test "emits dead-letter telemetry when a worker crash exhausts the retries", %{
+      instance: instance,
+      command: command
+    } do
+      command_id = command.id
+      max_retries = Application.get_env(:double_entry_ledger, :command_queue)[:max_retries] || 5
+      dead_lettered = attach_telemetry([:double_entry_ledger, :command, :dead_letter])
+
+      command.command_queue_item
+      |> Ecto.Changeset.change(%{retry_count: max_retries})
+      |> Repo.update!()
+
+      DoubleEntryLedger.MockCommandWorker
+      |> stub(:process_command_with_id, fn id, grant ->
+        {:ok, _claimed} = Scheduling.claim_command_for_processing(id, grant)
+        raise "crash to dead-letter"
+      end)
+
+      {_pid, ref} = start_processor(instance.id)
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert_receive {:telemetry_event, ^dead_lettered, _, _, %{command_id: ^command_id}}
+    end
   end
 
   describe "batch mode (BATCH=on)" do
