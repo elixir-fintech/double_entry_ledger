@@ -14,17 +14,30 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   ledger's lease, start an `InstanceProcessor` with the grant, and wait
   for it to drain the queue, release the lease and stop normally. It
   runs for `:instance` or, in the addressed variant, for the instance
-  with that address; either way only that instance's queue drains.
+  with that address; either way only that instance's queue drains. The
+  processor's worker is `:command_worker` when a step has set one (a
+  mock that fails on purpose), `CommandWorker` otherwise.
+
+  Processing "exhaustively" repeats that, making every retry of the
+  instance due on the database clock after each round, until a round
+  leaves no retry scheduled: the queue retries a failing command until
+  it is processed or dead-lettered.
   """
 
   use Cucumber.StepDefinition
   import ExUnit.Assertions
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2, update: 3, where: 3]
 
   alias DoubleEntryLedger.Apis.CommandApi
   alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Lease}
   alias DoubleEntryLedger.{CommandQueueItem, JournalEvent, Repo, Transaction}
   alias DoubleEntryLedger.Stores.{CommandStore, InstanceStore}
+  alias DoubleEntryLedger.Workers.CommandWorker
+
+  # Rounds `processes the ledger's commands exhaustively` may take before
+  # it gives up: a first attempt plus the queue's retries (5 by default)
+  # fit with room to spare.
+  @max_drain_rounds 20
 
   step "I enqueue a create transaction command from {string} with idempotency key {string} with entries:",
        %{args: [source, idempk]} = context do
@@ -61,13 +74,24 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   end
 
   step "the command queue processes the ledger's commands", context do
-    process_queue(context.instance.id)
+    process_queue(context, context.instance.id)
+    context
+  end
+
+  step "the command queue processes the ledger's commands exhaustively", context do
+    drain_with_retries(context, context.instance.id, @max_drain_rounds)
     context
   end
 
   step "the command queue processes the commands of instance {string}",
        %{args: [address]} = context do
-    process_queue(instance!(address).id)
+    process_queue(context, instance!(address).id)
+    context
+  end
+
+  step "the retry becomes due", context do
+    query = from(q in CommandQueueItem, where: q.command_id == ^context.command.id)
+    assert {1, _} = make_retries_due(query)
     context
   end
 
@@ -173,14 +197,47 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
     context
   end
 
-  defp process_queue(instance_id) do
+  defp process_queue(context, instance_id) do
     {:ok, grant, info} = Lease.acquire(instance_id, Lease.owner_id("cucumber"))
     Lease.emit_acquisition_events(grant, info)
 
-    {:ok, pid} = InstanceProcessor.start_link(instance_id: instance_id, grant: grant)
+    {:ok, pid} =
+      InstanceProcessor.start_link(
+        instance_id: instance_id,
+        grant: grant,
+        worker: Map.get(context, :command_worker, CommandWorker)
+      )
+
     ref = Process.monitor(pid)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+  end
+
+  defp drain_with_retries(_context, instance_id, 0) do
+    flunk("instance #{instance_id} still had a retry scheduled after #{@max_drain_rounds} rounds")
+  end
+
+  defp drain_with_retries(context, instance_id, rounds) do
+    process_queue(context, instance_id)
+
+    case make_retries_due(from(q in CommandQueueItem, where: q.instance_id == ^instance_id)) do
+      {0, _} -> :ok
+      {_due, _} -> drain_with_retries(context, instance_id, rounds - 1)
+    end
+  end
+
+  # Moves the retry deadline of every `:failed` or `:occ_timeout` row in
+  # `query` one second into the database clock's past, which is what the
+  # claim compares it to.
+  defp make_retries_due(query) do
+    query
+    |> where([q], q.status in [:failed, :occ_timeout])
+    |> update([q],
+      set: [
+        next_retry_after: fragment("timezone('UTC', statement_timestamp()) - interval '1 second'")
+      ]
+    )
+    |> Repo.update_all([])
   end
 
   defp instance!(address) do

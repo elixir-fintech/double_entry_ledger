@@ -44,6 +44,10 @@ defmodule DoubleEntryLedger.Features.Support.Telemetry do
     [:double_entry_ledger, :lease, :released]
   ]
 
+  @doc "The events every scenario captures, as `:telemetry` names them."
+  @spec events() :: [[atom()]]
+  def events, do: @events
+
   before_scenario context do
     ref = make_ref()
     handler_id = "cucumber-telemetry-#{inspect(ref)}"

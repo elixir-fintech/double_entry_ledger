@@ -1,4 +1,3 @@
-@wip
 Feature: Command failures and retries
   The queue distinguishes terminal validation failures from transient
   ones. Validation failures are dead-lettered and never retried;
