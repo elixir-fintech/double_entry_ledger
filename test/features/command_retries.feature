@@ -37,6 +37,7 @@ Feature: Command failures and retries
     And the queue item has a retry scheduled
     And a "command retry" telemetry event is emitted
 
+  @legacy_mock
   Scenario: An optimistic concurrency conflict is marked occ_timeout and retried
     Given an enqueued command that hits an optimistic concurrency conflict
     When the command queue processes the ledger's commands
@@ -66,6 +67,7 @@ Feature: Command failures and retries
     And the queue item records the failure
     And a "command dead letter" telemetry event is emitted
 
+  @legacy_mock
   Scenario: A failed command leaves no partial projections
     Given an enqueued command whose processing fails after writing its transaction
     When the command queue processes the ledger's commands
