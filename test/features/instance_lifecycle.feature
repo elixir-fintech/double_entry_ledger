@@ -93,6 +93,8 @@ Feature: Instance lifecycle
     And the posted debit of "cash:usd" is overwritten in the database with 40000
     When I validate the balances of the ledger instance
     Then validation fails
+    And the EUR validation report shows posted debit 110000 and posted credit 100000
+    And the USD validation report shows posted debit 40000 and posted credit 50000
 
   Scenario: An instance with only queued commands cannot be deleted
     A queued command is part of the instance's history even before it

@@ -6,6 +6,15 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: deleting an instance raised `Ecto.ConstraintError` instead of
+  returning `{:error, changeset}` when the first reference Postgres found
+  was a journal event, idempotency key, queue item or pending transaction
+  lookup. `Instance.delete_changeset/1` now maps every foreign key that can
+  refuse the delete.
+- Changed: a delete refused by the instance's commands reports
+  `commands: "are still associated with this entry"`, the message the
+  accounts and transactions errors already use, instead of the misleading
+  `"does not exist"`.
 - Fixed: **batched processing ignored idempotency keys, so a re-sent command
   could be applied twice.** This affects 0.5.0 and 0.6.0 with `batch_enabled:
   true`; per-command processing was not affected. The batch neither wrote nor

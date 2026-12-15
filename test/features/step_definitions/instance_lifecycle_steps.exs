@@ -118,14 +118,13 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.InstanceLifecycleSteps do
 
   # Every scenario that refuses a deletion has commands in the
   # instance's history, and the commands foreign key is the first one
-  # Postgres checks. `Instance.delete_changeset/1` maps it with
-  # `foreign_key_constraint/3`, whose default message this is.
+  # Postgres checks.
   step "the instance deletion is rejected", context do
     assert {:error, %Ecto.Changeset{errors: errors}} = context.instance_deletion
 
     assert errors == [
              commands:
-               {"does not exist",
+               {"are still associated with this entry",
                 [constraint: :foreign, constraint_name: "commands_instance_id_fkey"]}
            ]
 
