@@ -64,6 +64,22 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommandMapTes
       assert Keyword.has_key?(changeset.errors, :key_hash)
     end
 
+    test "a duplicate source_idempk emits an idempotency hit for its instance",
+         %{
+           instance: %{id: instance_id}
+         } = ctx do
+      ref = attach_telemetry([:double_entry_ledger, :command, :idempotency_hit])
+      command_map = create_transaction_command_map(ctx)
+      {:ok, _transaction, _command} = CreateTransactionCommandMap.process(command_map)
+
+      {:error, _changeset} = CreateTransactionCommandMap.process(command_map)
+
+      assert_receive {:telemetry_event, ^ref, _event, _measurements,
+                      %{instance_id: ^instance_id, source_idempk: source_idempk}}
+
+      assert source_idempk == command_map.source_idempk
+    end
+
     test "return TransactionCommandMap changeset for other errors", ctx do
       # successfully create command
       command_map = create_transaction_command_map(ctx, :pending)

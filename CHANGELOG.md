@@ -6,6 +6,10 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: the `[:double_entry_ledger, :command, :idempotency_hit]` event
+  always carried `instance_id: nil`, so metrics or handlers split by
+  instance lost every duplicate a synchronous transaction command hit. It now
+  carries the instance of the refused idempotency key.
 - Fixed: a queued command whose worker task crashed (any raised exception)
   was rescheduled or dead-lettered without emitting
   `[:double_entry_ledger, :command, :retry]` or

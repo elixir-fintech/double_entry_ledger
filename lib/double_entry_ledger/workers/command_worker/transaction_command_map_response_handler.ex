@@ -80,7 +80,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandMapResponseH
 
         Telemetry.command_idempotency_hit(%{
           action: command_map.action,
-          instance_id: nil,
+          instance_id: Changeset.get_field(changeset, :instance_id),
           source: command_map.source,
           source_idempk: command_map.source_idempk,
           trace_context: command_map.trace_context
