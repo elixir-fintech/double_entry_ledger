@@ -82,7 +82,10 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHand
       # never deleted: a retry would be refused again.
       {:error, :idempotency, %Changeset{data: %IdempotencyKey{}} = changeset, _} ->
         {:ok, message} = warn("Idempotency violation", original_event, changeset)
-        mark_as_dead_letter(original_event, message)
+
+        original_event
+        |> mark_as_dead_letter(message)
+        |> report_idempotency_hit()
 
       {:error, step, error, _} ->
         {:ok, message} = error("Step :#{step} failed.", original_event, error)
@@ -90,6 +93,20 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHand
         schedule_retry_with_reason(original_event, message, :failed)
     end
   end
+
+  # Reported once the dead letter has committed, like its dead-letter
+  # event: a write that rolled back leaves the duplicate to be caught again.
+  defp report_idempotency_hit({:error, %Command{} = command} = result) do
+    Telemetry.command_idempotency_hit(
+      command.command_map,
+      command.instance_id,
+      command.trace_context
+    )
+
+    result
+  end
+
+  defp report_idempotency_hit(result), do: result
 
   @doc """
   Handles errors that occur during transaction map conversion.

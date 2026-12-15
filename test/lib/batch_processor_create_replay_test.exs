@@ -126,6 +126,38 @@ defmodule DoubleEntryLedger.BatchProcessorCreateReplayTest do
     end
   end
 
+  # A refused replay is a duplicate whichever path refuses it, so each
+  # reports `[:command, :idempotency_hit]` as the synchronous path does.
+  describe "idempotency hit telemetry for a refused replay" do
+    setup [:create_instance, :create_accounts]
+
+    test "the single path reports the replay it dead-letters",
+         %{instance: %{id: instance_id} = inst, accounts: [a1, a2, _, _]} do
+      ref = attach_telemetry([:double_entry_ledger, :command, :idempotency_hit])
+      create = insert_create(inst, :posted, a1, a2)
+      {:ok, _, _} = CommandWorker.process_command_with_id(create.id)
+      replay = insert_create(inst, :posted, a1, a2)
+
+      {:error, %Command{}} = CommandWorker.process_command_with_id(replay.id)
+
+      assert_receive {:telemetry_event, ^ref, _event, _measurements,
+                      %{instance_id: ^instance_id, source: "src", source_idempk: "tx-1"}}
+    end
+
+    test "the batch reports the replay it dead-letters",
+         %{instance: %{id: instance_id} = inst, accounts: [a1, a2, _, _]} do
+      ref = attach_telemetry([:double_entry_ledger, :command, :idempotency_hit])
+      create = insert_create(inst, :posted, a1, a2)
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([create])
+      replay = insert_create(inst, :posted, a1, a2)
+
+      {:ok, %{failures: [%{reason: :idempotency_violation}]}} = BatchProcessor.run_batch([replay])
+
+      assert_receive {:telemetry_event, ^ref, _event, _measurements,
+                      %{instance_id: ^instance_id, source: "src", source_idempk: "tx-1"}}
+    end
+  end
+
   describe "replayed pending create after its transaction was finalized" do
     setup [:create_instance, :create_accounts]
 

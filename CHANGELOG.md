@@ -10,6 +10,12 @@ project follows [Semantic Versioning](https://semver.org/).
   always carried `instance_id: nil`, so metrics or handlers split by
   instance lost every duplicate a synchronous transaction command hit. It now
   carries the instance of the refused idempotency key.
+- Fixed: `[:double_entry_ledger, :command, :idempotency_hit]` fired only
+  for duplicates refused on the synchronous path. A duplicate the queue
+  worker or the batch refused was dead-lettered with only a dead-letter
+  event, so idempotency-hit counts missed every re-sent queued command. Both
+  paths now emit it too, with the same metadata, once the dead letter has
+  committed.
 - Fixed: a queued command whose worker task crashed (any raised exception)
   was rescheduled or dead-lettered without emitting
   `[:double_entry_ledger, :command, :retry]` or

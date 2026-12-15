@@ -548,6 +548,20 @@ defmodule DoubleEntryLedger.BatchProcessor do
     Enum.each(processed, &emit_command_span(&1.command, per_cmd_duration, batch_size))
   end
 
+  # A command refused for its idempotency key was dead-lettered in the batch
+  # that just committed; it is reported as the single-command path reports it.
+  defp emit_idempotency_hits(failures) do
+    for %{reason: :idempotency_violation, command: command} <- failures do
+      Telemetry.command_idempotency_hit(
+        command.command_map,
+        command.instance_id,
+        command.trace_context
+      )
+    end
+
+    :ok
+  end
+
   # Synthesize the :start/:stop pair `Telemetry.command_process_span/2` emits
   # via `:telemetry.span`, sharing one span context so consumers can pair
   # them, and tagging the batch size.
@@ -811,6 +825,8 @@ defmodule DoubleEntryLedger.BatchProcessor do
         Enum.each(persisted_failures, fn plan ->
           Scheduling.emit_persisted_failure(plan.command, plan.status, plan.error)
         end)
+
+        emit_idempotency_hits(write_plan.failures)
 
         emit_telemetry(commands, write_plan, attempt)
         {:ok, write_plan}
