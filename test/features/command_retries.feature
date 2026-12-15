@@ -67,13 +67,16 @@ Feature: Command failures and retries
     And a "command dead letter" telemetry event is emitted
 
   Scenario: A failed command leaves no partial projections
-    Given I enqueue a create transaction command from "billing" with idempotency key "bad-3" with entries:
-      | account       | amount | currency |
-      | ghost:eur     | 100000 | EUR      |
-      | capital:eur   | 100000 | EUR      |
+    Given an enqueued command whose processing fails after writing its transaction
     When the command queue processes the ledger's commands
-    Then the ledger instance has 0 transactions
+    Then the command's queue item status is failed
+    And the transaction written before the failure was rolled back
+    And the ledger instance has 0 transactions
+    And the posted balance of "cash:eur" is 0
     And the posted balance of "capital:eur" is 0
+    And the account "cash:eur" has 0 balance history entries
+    And the account "capital:eur" has 0 balance history entries
+    And the ledger instance has 2 journal events
 
   Scenario: A crashed worker task is retried automatically
     Worker tasks are monitored; an in-process crash schedules a retry
@@ -81,4 +84,4 @@ Feature: Command failures and retries
     Given an enqueued command whose worker task crashes
     When the command queue processes the ledger's commands
     Then the command has a retry scheduled
-    And the command's queue item was not marked processed
+    And the command's queue item status is failed

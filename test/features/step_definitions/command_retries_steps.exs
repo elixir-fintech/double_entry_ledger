@@ -20,7 +20,12 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     * an optimistic concurrency conflict runs the real
       `CreateTransactionCommand` against `DoubleEntryLedger.MockRepo`,
       whose `insert/1` raises `Ecto.StaleEntryError` on every attempt,
-      the conflict `CreateTransactionCommandTest` injects.
+      the conflict `CreateTransactionCommandTest` injects;
+    * a failure after writing runs the same worker against a `MockRepo`
+      whose `insert/1` really inserts the transaction, with its entries
+      and their accounts' new balances, inside the processing database
+      transaction, sends the inserted transaction to the scenario
+      process and then raises, crashing the task mid-write.
 
   Mox expectations belong to the scenario's process; the processor's
   worker tasks are allowed in lazily, through whichever processor is
@@ -34,7 +39,16 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
 
   alias DoubleEntryLedger.Apis.CommandApi
   alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Scheduling}
-  alias DoubleEntryLedger.{CommandQueueItem, MockCommandWorker, MockRepo, Repo}
+
+  alias DoubleEntryLedger.{
+    CommandQueueItem,
+    Entry,
+    MockCommandWorker,
+    MockRepo,
+    Repo,
+    Transaction
+  }
+
   alias DoubleEntryLedger.Stores.CommandStore
   alias DoubleEntryLedger.Workers.CommandWorker
   alias DoubleEntryLedger.Workers.CommandWorker.CreateTransactionCommand
@@ -73,7 +87,21 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     end)
 
     Mox.stub(MockRepo, :transaction, &Repo.transaction/1)
-    Mox.stub(MockCommandWorker, :process_command_with_id, &claim_and_conflict/2)
+    Mox.stub(MockCommandWorker, :process_command_with_id, &claim_and_process_with_mock_repo/2)
+    context |> enqueue_payment!() |> use_mock_worker()
+  end
+
+  step "an enqueued command whose processing fails after writing its transaction", context do
+    scenario = self()
+
+    Mox.stub(MockRepo, :insert, fn changeset ->
+      {:ok, transaction} = Repo.insert(changeset)
+      send(scenario, {:written_before_failure, transaction})
+      raise "unexpected failure after writing transaction #{transaction.id}"
+    end)
+
+    Mox.stub(MockRepo, :transaction, &Repo.transaction/1)
+    Mox.stub(MockCommandWorker, :process_command_with_id, &claim_and_process_with_mock_repo/2)
     context |> enqueue_payment!() |> use_mock_worker()
   end
 
@@ -124,8 +152,18 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     context
   end
 
-  step "the command's queue item was not marked processed", context do
-    refute queue_item(context).status == :processed
+  # The written transaction, as the worker saw it inside its database
+  # transaction, must hold both entries and both accounts' raised posted
+  # balances, so the failure struck after writing had started; none of
+  # its rows may outlive the rollback.
+  step "the transaction written before the failure was rolled back", context do
+    assert_received {:written_before_failure, %Transaction{id: id, entries: entries}}
+    assert [%Entry{}, %Entry{}] = entries
+    assert Enum.map(entries, & &1.account.posted.amount) == [100_000, 100_000]
+
+    entry_ids = Enum.map(entries, & &1.id)
+    assert Repo.get(Transaction, id) == nil
+    assert Repo.all(from(e in Entry, where: e.id in ^entry_ids)) == []
     context
   end
 
@@ -153,7 +191,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     exit(:worker_crashed)
   end
 
-  defp claim_and_conflict(command_id, grant) do
+  defp claim_and_process_with_mock_repo(command_id, grant) do
     {:ok, claimed} = Scheduling.claim_command_for_processing(command_id, grant)
     CreateTransactionCommand.process(claimed, MockRepo)
   end

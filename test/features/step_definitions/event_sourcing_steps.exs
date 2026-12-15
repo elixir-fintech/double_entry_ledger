@@ -27,6 +27,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.EventSourcingSteps do
 
   alias DoubleEntryLedger.{
     Account,
+    Balance,
     BalanceHistoryEntry,
     Command,
     Entry,
@@ -128,6 +129,22 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.EventSourcingSteps do
 
     assert [^entry_id] = transaction_entries
     Map.put(context, :history_entry, Repo.get!(Entry, entry_id))
+  end
+
+  # A row snapshots the account's pending `Balance` after the change; its
+  # `debit` is the cumulative pending debit, which an update of a hold
+  # replaces with the new amount.
+  step "the latest balance history entry of {string} shows a pending debit of {int}",
+       %{args: [address, expected]} = context do
+    %Account{id: account_id} = account!(context, address)
+
+    {:ok, {[latest | _], _meta}} =
+      AccountStore.list_balance_history_by_address(context.instance.address, address)
+
+    assert %BalanceHistoryEntry{account_id: ^account_id, pending: %Balance{debit: ^expected}} =
+             latest
+
+    context
   end
 
   step "that entry links to the transaction", context do
