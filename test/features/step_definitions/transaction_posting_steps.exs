@@ -20,7 +20,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
   entry-table steps in `AvailableBalancesSteps` set, so "the pending
   transaction" steps work after either way of creating one. The
   `I create a ... transaction of ...` step also collects its commands,
-  in creation order, as `:transaction_commands`.
+  in creation order, as `:transaction_commands`, and keeps the params
+  of the latest as `:transaction_params`.
   """
 
   use Cucumber.StepDefinition
@@ -66,6 +67,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
 
     context
     |> Map.put(:transaction_key, key)
+    |> Map.put(:transaction_params, params)
     |> Map.put(:command, command)
     |> Map.update(:transaction_commands, [command], &(&1 ++ [command]))
   end

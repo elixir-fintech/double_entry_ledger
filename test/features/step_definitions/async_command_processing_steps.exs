@@ -6,7 +6,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   Commands are enqueued through `CommandApi.create_from_params/1`, which
   stores them with a `:pending` queue item and returns at once. "The
   command" is the most recently enqueued one, kept as `:command`;
-  `:commands` holds every command the scenario enqueued, in order. An
+  `:commands` holds every command the scenario enqueued, in order, and
+  `:enqueued_params` the params the latest one was enqueued with. An
   enqueued update transaction command is also "the update command",
   kept as `:update_command`.
 
@@ -271,6 +272,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
 
     context
     |> Map.put(:command, command)
+    |> Map.put(:enqueued_params, params)
     |> Map.update(:commands, [command], &(&1 ++ [command]))
   end
 

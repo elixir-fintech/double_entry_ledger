@@ -75,6 +75,11 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
     update!(context, %{"status" => :posted, "entries" => entries(context)})
   end
 
+  step "I update the pending transaction with update idempotency key {string} with entries:",
+       %{args: [update_idempk]} = context do
+    update!(context, %{"status" => :pending, "entries" => entries(context)}, update_idempk)
+  end
+
   step "I attempt to post that transaction again", context do
     attempt_update(context, %{"status" => :posted})
   end
@@ -102,6 +107,12 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
 
   step "I attempt to post the pending transaction with entries:", context do
     attempt_update(context, %{"status" => :posted, "entries" => entries(context)})
+  end
+
+  step "I attempt to update the pending transaction with update idempotency key {string} with entries:",
+       %{args: [update_idempk]} = context do
+    payload = %{"status" => :pending, "entries" => entries(context)}
+    attempt_update(context, payload, update_idempk)
   end
 
   step "the transaction is rejected with an error containing {string}",
@@ -146,24 +157,26 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
     {key, params}
   end
 
-  defp update_params(context, payload) do
+  # An update without a named update idempotency key gets a fresh one,
+  # so it never collides with an earlier update.
+  defp update_params(context, payload, update_idempk \\ Ecto.UUID.generate()) do
     Map.merge(context.transaction_key, %{
       "action" => "update_transaction",
       "instance_address" => context.instance.address,
-      "update_idempk" => Ecto.UUID.generate(),
+      "update_idempk" => update_idempk,
       "payload" => payload
     })
   end
 
-  defp update!(context, payload) do
+  defp update!(context, payload, update_idempk \\ Ecto.UUID.generate()) do
     assert {:ok, _transaction, command} =
-             CommandApi.process_from_params(update_params(context, payload))
+             CommandApi.process_from_params(update_params(context, payload, update_idempk))
 
     Map.put(context, :command, command)
   end
 
-  defp attempt_update(context, payload) do
-    result = CommandApi.process_from_params(update_params(context, payload))
+  defp attempt_update(context, payload, update_idempk \\ Ecto.UUID.generate()) do
+    result = CommandApi.process_from_params(update_params(context, payload, update_idempk))
     Map.put(context, :transaction_update_result, result)
   end
 

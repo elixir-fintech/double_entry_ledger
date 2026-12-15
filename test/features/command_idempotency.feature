@@ -1,4 +1,3 @@
-@wip
 Feature: Command idempotency
   Every command is keyed by its instance, source, and source idempotency
   key; updates add their own update idempotency key. The hash of these
@@ -23,11 +22,12 @@ Feature: Command idempotency
   Scenario: A duplicate create is detected as an idempotency hit
     When I create a posted transaction of 100000 EUR between "cash:eur" and "capital:eur"
     And I create the same transaction again
-    Then an "idempotency hit" telemetry event is emitted
+    Then a "command idempotency hit" telemetry event is emitted
+    And the transaction is rejected with an error containing "idempotency violation"
     And the posted balance of "cash:eur" is 100000
 
   Scenario: The same idempotency key from a different source is accepted
-    When I enqueue a create transaction command from "checkout" with idempotency key "order-1" with entries:
+    Given I enqueue a create transaction command from "checkout" with idempotency key "order-1" with entries:
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 100000 | EUR      |
@@ -35,10 +35,12 @@ Feature: Command idempotency
       | account       | amount | currency |
       | cash:eur      | 50000  | EUR      |
       | capital:eur   | 50000  | EUR      |
-    Then 2 commands are stored
+    When the command queue processes the ledger's commands
+    Then both commands are processed
+    And the posted balance of "cash:eur" is 150000
 
   Scenario: The same source with a different idempotency key is accepted
-    When I enqueue a create transaction command from "checkout" with idempotency key "order-1" with entries:
+    Given I enqueue a create transaction command from "checkout" with idempotency key "order-1" with entries:
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 100000 | EUR      |
@@ -46,7 +48,9 @@ Feature: Command idempotency
       | account       | amount | currency |
       | cash:eur      | 50000  | EUR      |
       | capital:eur   | 50000  | EUR      |
-    Then 2 commands are stored
+    When the command queue processes the ledger's commands
+    Then both commands are processed
+    And the posted balance of "cash:eur" is 150000
 
   Scenario: A hold registers itself in the pending transaction lookup
     When I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
