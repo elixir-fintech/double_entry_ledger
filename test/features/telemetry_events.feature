@@ -1,4 +1,3 @@
-@wip
 Feature: Telemetry events
   The library emits telemetry for every observable lifecycle change so
   consumers can monitor and alert. Each family of events carries the
@@ -75,7 +74,8 @@ Feature: Telemetry events
     the business write still succeeds.
     Given a telemetry handler that raises on every event
     When I create a posted transaction of 10000 EUR between "cash:eur" and "capital:eur"
-    Then the posted balance of "cash:eur" is 10000
+    Then the raising telemetry handler has been detached
+    And the posted balance of "cash:eur" is 10000
 
   Scenario: A command's trace context reaches its telemetry
     Consumers pass a vendor-neutral trace context with the command; the

@@ -72,6 +72,21 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TransactionPostingSteps do
     |> Map.update(:transaction_commands, [command], &(&1 ++ [command]))
   end
 
+  # The table's key/value rows are the command's trace context, kept as
+  # `:trace_context` for the telemetry steps to look for.
+  step "I create a {word} transaction of {int} {word} between {string} and {string} with trace context:",
+       %{args: [status, amount, currency, from, to]} = context do
+    trace_context = Map.new(context.datatable.maps, &{&1["key"], &1["value"]})
+    {key, params} = create_params(context, status, amount, currency, from, to)
+    params = Map.put(params, "trace_context", trace_context)
+    assert {:ok, _transaction, command} = CommandApi.process_from_params(params)
+
+    context
+    |> Map.put(:transaction_key, key)
+    |> Map.put(:command, command)
+    |> Map.put(:trace_context, trace_context)
+  end
+
   # Filler transactions for listing scenarios: each moves a constant
   # amount in the currency of `from`, and leaves `:transaction_key` and
   # `:command` on the transaction created before them.
