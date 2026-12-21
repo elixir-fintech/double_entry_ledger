@@ -73,7 +73,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   so does a mapped command that follows an unmappable one with its key. A
   create with no entries
   (`{:transformer_error, :no_entries_provided}`) is a validation failure on
-  the single-command path, so it is retried and takes no key.
+  the single-command path, so it is dead-lettered and takes no key.
 
   Updates follow the single-command path's key rule (see
   `UpdateTransactionCommand.build_transaction/4`): an update whose create
@@ -435,13 +435,14 @@ defmodule DoubleEntryLedger.BatchProcessor do
       no DB activity.
     * Commands whose `command_map.action` is neither `:create_transaction`
       nor `:update_transaction` become failures with reason
-      `{:unsupported_action, action}`.
+      `{:unsupported_action, action}` and are dead-lettered at once.
     * Commands whose entries can't be extracted via
       `TransactionCommandTransformer.transaction_data_to_transaction_map/2`
       become failures with reason `{:transformer_error, reason}` and are
       dead-lettered at once; an unmappable command takes its key unless it is
       refused as a replay. A create with no entries
-      (`{:transformer_error, :no_entries_provided}`) is retried instead.
+      (`{:transformer_error, :no_entries_provided}`) is dead-lettered too but
+      takes no key, as on the single-command path.
     * A `:create_transaction` whose idempotency key already exists becomes a
       failure with reason `:idempotency_violation` and is dead-lettered, as
       on the single-command path. One that repeats the `source` and

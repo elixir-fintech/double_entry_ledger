@@ -434,12 +434,38 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # The tampered cmd's queue row has been marked :failed by the
-      # failure UPDATE writer (the orchestrator pushes
-      # unsupported-action into the same failures pipeline).
+      # Only a routing bug sends the batch an action it cannot write, and a
+      # retry is routed the same way, so the row is dead-lettered at once.
       bogus_qi = Repo.get!(CommandQueueItem, bogus.command_queue_item.id)
-      assert bogus_qi.status == :failed
+      assert bogus_qi.status == :dead_letter
+      assert bogus_qi.next_retry_after == nil
       assert length(bogus_qi.errors) == 1
+    end
+
+    test "a create with no entries is dead-lettered at once, as on the single-command path",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      command = insert_balanced_command(inst, a1, a2, :posted)
+
+      # Enqueue refuses a create with no entries and a stored one cannot be
+      # loaded, so the entries are emptied on the in-memory struct only.
+      empty =
+        Map.put(
+          command,
+          :command_map,
+          Map.put(
+            command.command_map,
+            :payload,
+            Map.put(command.command_map.payload, :entries, [])
+          )
+        )
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([empty])
+
+      assert failure.reason == {:transformer_error, :no_entries_provided}
+      qi = Repo.get!(CommandQueueItem, command.command_queue_item.id)
+      assert qi.status == :dead_letter
+      assert qi.retry_count == 0
+      assert qi.next_retry_after == nil
     end
 
     # ── 8. transformer error: unknown account ─────────────────────

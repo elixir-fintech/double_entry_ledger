@@ -11,6 +11,11 @@ project follows [Semantic Versioning](https://semver.org/).
   whose entries did not fit its transaction, was retried with backoff until
   it ran out of retries, although every retry was refused the same way. It
   is now dead-lettered at once, as on the single-command path.
+- Changed: the batch no longer retries any command it refuses. A create
+  with no entries and a command whose action the batch cannot write are
+  dead-lettered at once too, so the batch failure writer only dead-letters
+  or defers; transient failures are still retried by the fallback and crash
+  cleanup paths.
 - Fixed: the `[:double_entry_ledger, :command, :idempotency_hit]` event
   always carried `instance_id: nil`, so metrics or handlers split by
   instance lost every duplicate a synchronous transaction command hit. It now

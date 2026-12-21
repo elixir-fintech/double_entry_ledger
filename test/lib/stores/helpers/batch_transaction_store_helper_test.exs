@@ -20,15 +20,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
   import DoubleEntryLedger.{AccountFixtures, InstanceFixtures}
 
-  # `Scheduling.calculate_retry_delay/1` for retry_count 0: base delay plus a
-  # jitter of 1..(base/10 + 1) seconds.
-  @base_retry_delay Application.compile_env(
-                      :double_entry_ledger,
-                      [:command_queue, :base_retry_delay],
-                      30
-                    )
-  @first_retry_delay_range @base_retry_delay..(@base_retry_delay + div(@base_retry_delay, 10) + 1)
-
   alias DoubleEntryLedger.{
     Account,
     BalanceHistoryEntry,
@@ -1147,7 +1138,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       [_plan] =
         BatchTransactionStoreHelper.write_failures(
-          [%{command: command, reason: {:transformer_error, :no_entries_provided}}],
+          [%{command: command, reason: {:unbalanced}}],
           Repo,
           DateTime.utc_now()
         )
@@ -1166,35 +1157,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       assert count(CommandQueueItem) == qi_before
     end
 
-    # ── 2. single retryable failure ──────────────────────────────────
-    #
-    # A create with no entries is the one failure the batch retries, as the
-    # single-command path does; every fold failure is dead-lettered (below).
-
-    test "single retryable failure marks queue row :failed, leaves retry_count untouched, sets future next_retry_after, appends one error",
-         ctx do
-      [command] = insert_commands(ctx, 1, :posted)
-      now = DateTime.utc_now()
-
-      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
-
-      [_plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, now)
-
-      qi = reload_qi(command.command_queue_item.id)
-
-      assert qi.status == :failed
-      # Legacy `schedule_retry_changeset/4` does NOT touch retry_count;
-      # the bump happens at claim time via `retry_count_by_status/1`.
-      assert qi.retry_count == command.command_queue_item.retry_count
-      assert qi.processing_completed_at != nil
-      assert qi.next_retry_after != nil
-      assert DateTime.compare(qi.next_retry_after, now) == :gt
-
-      assert length(qi.errors) == 1
-      [%{"message" => message, "inserted_at" => _}] = qi.errors
-      assert String.contains?(message, "no_entries_provided")
-    end
-
     test "single :unbalanced failure is dead-lettered at once with retries left", ctx do
       [command] = insert_commands(ctx, 1, :posted)
 
@@ -1209,28 +1171,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       assert qi.next_retry_after == nil
       [%{"message" => message}] = qi.errors
       assert String.contains?(message, "balance")
-    end
-
-    test "retry branch lets the database compute next_retry_after from the delay", ctx do
-      [command] = insert_commands(ctx, 1, :posted)
-
-      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
-
-      [plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, DateTime.utc_now())
-
-      # The plan carries a delay instruction, not an application timestamp.
-      assert plan.status == :failed
-      assert plan.next_retry_after == nil
-      assert plan.retry_delay_seconds in @first_retry_delay_range
-
-      qi = reload_qi(command.command_queue_item.id)
-
-      # The trigger consumed the delay and stamped both timestamps from the
-      # same database clock reading.
-      assert qi.retry_delay_seconds == nil
-
-      assert DateTime.diff(qi.next_retry_after, qi.processing_completed_at, :second) ==
-               plan.retry_delay_seconds
     end
 
     test "dependency wait without a create retry time is retried one database second later",
@@ -1303,43 +1243,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       assert String.contains?(message, "negative")
     end
 
-    # ── 4. command at/over max retries gets dead-lettered ────────────
-
-    test "command with retry_count >= max retries gets marked :dead_letter with next_retry_after = nil",
-         ctx do
-      [command] = insert_commands(ctx, 1, :posted)
-      now = DateTime.utc_now()
-
-      max_retries = Application.get_env(:double_entry_ledger, :command_queue)[:max_retries] || 5
-
-      # Bump retry_count to max so the legacy `Scheduling` helper
-      # produces a `dead_letter_changeset` instead of a retry.
-      command.command_queue_item
-      |> Ecto.Changeset.change(%{retry_count: max_retries})
-      |> Repo.update!()
-
-      # Reload so the writer sees the bumped retry_count.
-      command = reload_command_with_qi(command.id)
-
-      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
-
-      [_plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, now)
-
-      qi = reload_qi(command.command_queue_item.id)
-
-      assert qi.status == :dead_letter
-      assert qi.next_retry_after == nil
-      # Legacy `dead_letter_changeset/2` does NOT touch retry_count;
-      # it stays at whatever the most recent claim wrote.
-      assert qi.retry_count == max_retries
-      assert qi.processing_completed_at != nil
-
-      # Dead-letter still records the failure in the errors array.
-      assert length(qi.errors) == 1
-      [%{"message" => message}] = qi.errors
-      assert is_binary(message)
-    end
-
     # ── 5. multiple failures, one with pre-existing errors ───────────
 
     test "multiple fold failures: each row dead-lettered; pre-existing errors entry preserved alongside new",
@@ -1401,33 +1304,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       assert String.contains?(m3, "account not found")
     end
 
-    # ── 7. processor_id cleared on :failed (matches schedule_retry_changeset) ─
-
-    test "write_failures/3 clears processor_id on :failed branch (mirrors schedule_retry_changeset)",
-         ctx do
-      [command] = insert_commands(ctx, 1, :posted)
-      now = DateTime.utc_now()
-
-      # Seed a known processor_id so we can detect that the writer cleared it.
-      command.command_queue_item
-      |> Ecto.Changeset.change(processor_id: "test-processor")
-      |> Repo.update!()
-
-      command = reload_command_with_qi(command.id)
-      assert command.command_queue_item.processor_id == "test-processor"
-
-      [_plan] =
-        BatchTransactionStoreHelper.write_failures(
-          [%{command: command, reason: {:transformer_error, :no_entries_provided}}],
-          Repo,
-          now
-        )
-
-      qi = reload_qi(command.command_queue_item.id)
-      assert qi.status == :failed
-      assert qi.processor_id == nil
-    end
-
     # ── 8. processor_id preserved on :dead_letter (matches dead_letter_changeset) ─
 
     test "write_failures/3 preserves processor_id on :dead_letter branch (mirrors dead_letter_changeset)",
@@ -1437,8 +1313,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       max_retries = Application.get_env(:double_entry_ledger, :command_queue)[:max_retries] || 5
 
-      # Push retry_count to max so legacy dispatches to dead_letter, and
-      # seed a processor_id we can detect is preserved unchanged.
+      # Seed a processor_id we can detect is preserved unchanged.
       command.command_queue_item
       |> Ecto.Changeset.change(retry_count: max_retries, processor_id: "test-processor")
       |> Repo.update!()
