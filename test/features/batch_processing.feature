@@ -1,4 +1,3 @@
-@wip
 Feature: Batch processing
   With batching enabled, compatible transaction commands are claimed
   and written together in one database transaction. Account commands
@@ -30,6 +29,7 @@ Feature: Batch processing
     And I enqueue 3 create transaction commands from "billing"
     When the command queue processes the ledger's commands
     Then all 3 commands are processed
+    And the "batch processed" telemetry events were for 2 and 1 commands
 
   Scenario: Account commands are never batched
     Given I enqueue a create account command from "back-office" with payload:
@@ -44,6 +44,7 @@ Feature: Batch processing
     When the command queue processes the ledger's commands
     Then the account "fees:eur" exists
     And the posted balance of "cash:eur" is 10000
+    And a "batch processed" telemetry event is emitted for 1 command
 
   Scenario: An update whose create is in the same batch waits for the next round
     Given I enqueue a create transaction command from "checkout" with idempotency key "hold-1" with payload status pending with entries:
@@ -53,6 +54,7 @@ Feature: Batch processing
     And I enqueue an update transaction command from "checkout" with idempotency key "hold-1" and update idempotency key "hold-1-post" to posted
     When the command queue processes the ledger's commands
     Then the pending balance of "cash:eur" is 20000
+    And the deferred commands become due
     When the command queue processes the ledger's commands
     Then the pending balance of "cash:eur" is 0
     And the posted balance of "cash:eur" is 20000
@@ -73,6 +75,7 @@ Feature: Batch processing
       | capital:eur   | 30000  | EUR      |
     When the command queue processes the ledger's commands
     Then the pending balance of "cash:eur" is 25000
+    And the deferred commands become due
     When the command queue processes the ledger's commands
     Then the pending balance of "cash:eur" is 30000
 
@@ -97,13 +100,21 @@ Feature: Batch processing
     And the posted balance of "cash:eur" is 20000
 
   Scenario: Batching can be switched on without restarting
-    Given batching is switched on at runtime
+    Given batching is switched off
     And I enqueue a create transaction command from "billing" with idempotency key "pay-1" with entries:
       | account       | amount | currency |
       | cash:eur      | 10000  | EUR      |
       | capital:eur   | 10000  | EUR      |
-    When the command queue processes the ledger's commands
-    Then the command's queue item status is processed
+    And the command queue processes the ledger's commands
+    And no "batch processed" telemetry event was emitted
+    When batching is switched on at runtime
+    And I enqueue a create transaction command from "billing" with idempotency key "pay-2" with entries:
+      | account       | amount | currency |
+      | cash:eur      | 10000  | EUR      |
+      | capital:eur   | 10000  | EUR      |
+    And the command queue processes the ledger's commands
+    Then a "batch processed" telemetry event is emitted for 1 command
+    And the posted balance of "cash:eur" is 20000
 
   Scenario: A batch crash hands back only the claims the processor still owns
     Claims another processor has taken over since are left alone.
