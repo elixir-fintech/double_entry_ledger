@@ -42,6 +42,7 @@ Feature: Command failures and retries
     Given an enqueued command that hits an optimistic concurrency conflict
     When the command queue processes the ledger's commands
     Then the command's queue item status is occ_timeout
+    And the queue item records the failure
     And the queue item has a retry scheduled
 
   Scenario: A retried command eventually succeeds
