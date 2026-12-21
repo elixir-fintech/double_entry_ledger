@@ -108,22 +108,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
 
   step "a failed command whose retry deadline is still in the future", context do
     context = enqueue_payment!(context)
-
-    assert {1, _} =
-             Repo.update_all(
-               from(q in CommandQueueItem,
-                 where: q.command_id == ^context.command.id,
-                 update: [
-                   set: [
-                     status: :failed,
-                     next_retry_after:
-                       fragment("timezone('UTC', statement_timestamp()) + interval '1 hour'")
-                   ]
-                 ]
-               ),
-               []
-             )
-
+    postpone_retry!(context.command)
     context
   end
 
@@ -166,6 +151,28 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     assert Repo.get(Transaction, id) == nil
     assert Repo.all(from(e in Entry, where: e.id in ^entry_ids)) == []
     context
+  end
+
+  # Marks the command failed with its retry due in an hour. Public for
+  # `QueueCoordinationSteps`.
+  @doc false
+  def postpone_retry!(command) do
+    assert {1, _} =
+             Repo.update_all(
+               from(q in CommandQueueItem,
+                 where: q.command_id == ^command.id,
+                 update: [
+                   set: [
+                     status: :failed,
+                     next_retry_after:
+                       fragment("timezone('UTC', statement_timestamp()) + interval '1 hour'")
+                   ]
+                 ]
+               ),
+               []
+             )
+
+    :ok
   end
 
   # The deadline is judged the way the claim judges it, on the database

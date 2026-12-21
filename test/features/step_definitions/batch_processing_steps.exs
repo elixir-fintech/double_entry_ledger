@@ -269,8 +269,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.BatchProcessingSteps do
   end
 
   # `count` posted payments of 10000 EUR from "cash:eur" to
-  # "capital:eur", each with its own idempotency key.
-  defp enqueue_payments!(context, source, count) do
+  # "capital:eur", each with its own idempotency key. Public for
+  # `QueueCoordinationSteps`, which enqueues them on other ledgers too.
+  @doc false
+  def enqueue_payments!(context, source, count) do
     Enum.reduce(1..count, context, fn n, acc ->
       AsyncCommandProcessingSteps.enqueue!(acc, %{
         "action" => "create_transaction",
