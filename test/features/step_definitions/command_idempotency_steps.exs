@@ -58,8 +58,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandIdempotencySteps do
     context
   end
 
-  # The duplicate's idempotency key is refused when the worker processes
-  # it, and the queue dead-letters it at once rather than retrying.
+  # The duplicate's idempotency key is refused when it is processed, and the
+  # queue dead-letters it at once rather than retrying. A batch that held
+  # both copies first defers the second, so its refusal may follow an
+  # earlier "duplicate in batch" error.
   step "exactly one of the commands is processed", context do
     items =
       context.commands
@@ -67,11 +69,11 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandIdempotencySteps do
       |> Enum.sort_by(& &1.status)
 
     assert [
-             %CommandQueueItem{status: :dead_letter, retry_count: 0, errors: [error]},
+             %CommandQueueItem{status: :dead_letter, retry_count: 0, errors: [error | _earlier]},
              %CommandQueueItem{status: :processed}
            ] = items
 
-    assert error["message"] =~ "Idempotency violation"
+    assert error["message"] =~ ~r/idempotency violation/i
     context
   end
 

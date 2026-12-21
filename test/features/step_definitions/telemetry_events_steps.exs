@@ -122,13 +122,5 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.TelemetryEventsSteps do
     end
   end
 
-  defp event_name(name) do
-    event = Enum.find(Telemetry.events(), &(event_words(&1) == name))
-    assert event, "no captured telemetry event is named #{inspect(name)}"
-    event
-  end
-
-  defp event_words([:double_entry_ledger | segments]) do
-    Enum.map_join(segments, " ", &(&1 |> Atom.to_string() |> String.replace("_", " ")))
-  end
+  defp event_name(name), do: Telemetry.event_named(name)
 end

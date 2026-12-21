@@ -43,6 +43,7 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
   alias DoubleEntryLedger.{
     CommandQueueItem,
     Entry,
+    LeaseFixtures,
     MockCommandWorker,
     MockRepo,
     Repo,
@@ -196,7 +197,11 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
     CreateTransactionCommand.process(claimed, MockRepo)
   end
 
+  # The mock is the per-command worker, which the batch path never calls, so
+  # these scenarios pin the per-command path even under `BATCH=on`, as
+  # `InstanceProcessorTest` does.
   defp use_mock_worker(context) do
+    :ok = LeaseFixtures.put_queue_config(batch_enabled: false)
     instance_id = context.instance.id
     processor = fn -> GenServer.whereis(InstanceProcessor.via_tuple(instance_id)) end
 

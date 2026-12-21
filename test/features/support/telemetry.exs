@@ -14,6 +14,7 @@ defmodule DoubleEntryLedger.Features.Support.Telemetry do
   """
 
   use Cucumber.Hooks
+  import ExUnit.Assertions, only: [assert: 2]
 
   alias DoubleEntryLedger.RepoCase
 
@@ -47,6 +48,24 @@ defmodule DoubleEntryLedger.Features.Support.Telemetry do
   @doc "The events every scenario captures, as `:telemetry` names them."
   @spec events() :: [[atom()]]
   def events, do: @events
+
+  @doc """
+  The captured event a step names by its words after the library prefix,
+  an underscore in a segment read as a space: "account updated" is
+  `[:double_entry_ledger, :account, :updated]`. A name that matches no
+  captured event fails the step as such, rather than leaving it to wait
+  for an event that cannot arrive.
+  """
+  @spec event_named(String.t()) :: [atom()]
+  def event_named(name) do
+    event = Enum.find(@events, &(event_words(&1) == name))
+    assert event, "no captured telemetry event is named #{inspect(name)}"
+    event
+  end
+
+  defp event_words([:double_entry_ledger | segments]) do
+    Enum.map_join(segments, " ", &(&1 |> Atom.to_string() |> String.replace("_", " ")))
+  end
 
   before_scenario context do
     ref = make_ref()

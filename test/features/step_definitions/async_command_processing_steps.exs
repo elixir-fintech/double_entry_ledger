@@ -17,7 +17,9 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   runs for `:instance` or, in the addressed variant, for the instance
   with that address; either way only that instance's queue drains. The
   processor's worker is `:command_worker` when a step has set one (a
-  mock that fails on purpose), `CommandWorker` otherwise.
+  mock that fails on purpose), `CommandWorker` otherwise, and its batch
+  processor likewise `:batch_processor` or `BatchProcessor`; whether it
+  batches at all is the `:batch_enabled` queue setting.
 
   Processing "exhaustively" repeats that, making every retry of the
   instance due on the database clock after each round, until a round
@@ -30,8 +32,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   import Ecto.Query, only: [from: 2, update: 3, where: 3]
 
   alias DoubleEntryLedger.Apis.CommandApi
+  alias DoubleEntryLedger.{BatchProcessor, CommandQueueItem, JournalEvent, Repo, Transaction}
   alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Lease}
-  alias DoubleEntryLedger.{CommandQueueItem, JournalEvent, Repo, Transaction}
   alias DoubleEntryLedger.Stores.{CommandStore, InstanceStore}
   alias DoubleEntryLedger.Workers.CommandWorker
 
@@ -206,7 +208,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
       InstanceProcessor.start_link(
         instance_id: instance_id,
         grant: grant,
-        worker: Map.get(context, :command_worker, CommandWorker)
+        worker: Map.get(context, :command_worker, CommandWorker),
+        batch_processor: Map.get(context, :batch_processor, BatchProcessor)
       )
 
     ref = Process.monitor(pid)
@@ -230,9 +233,16 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
   # Moves the retry deadline of every `:failed` or `:occ_timeout` row in
   # `query` one second into the database clock's past, which is what the
   # claim compares it to.
+  # Besides retries, a batch defers a command it must not apply yet (a
+  # duplicate, an update behind its create) as `:pending` with a deadline;
+  # that deferral comes due the same way.
   defp make_retries_due(query) do
     query
-    |> where([q], q.status in [:failed, :occ_timeout])
+    |> where(
+      [q],
+      q.status in [:failed, :occ_timeout] or
+        (q.status == :pending and not is_nil(q.next_retry_after))
+    )
     |> update([q],
       set: [
         next_retry_after: fragment("timezone('UTC', statement_timestamp()) - interval '1 second'")
@@ -256,7 +266,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
     }
   end
 
-  defp entries(rows) do
+  # `entries/1` and `enqueue!/2` are public for `BatchProcessingSteps`,
+  # which enqueues through the same path.
+  @doc false
+  def entries(rows) do
     Enum.map(rows, fn row ->
       %{
         "account_address" => row["account"],
@@ -266,7 +279,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AsyncCommandProcessingSteps
     end)
   end
 
-  defp enqueue!(context, params) do
+  @doc false
+  def enqueue!(context, params) do
     params = Map.put(params, "instance_address", context.instance.address)
     assert {:ok, command} = CommandApi.create_from_params(params)
 

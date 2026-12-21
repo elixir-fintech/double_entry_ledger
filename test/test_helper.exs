@@ -19,7 +19,8 @@ case System.get_env("INSERT_PATH") do
     # the insert_all path uses additional Repo.all + Repo.update_all
     # calls which the existing mocks don't cover. Skip under
     # insert_all and rely on the equivalence script for coverage.
-    ExUnit.configure(exclude: [:legacy_mock])
+    # `ExUnit.configure/1` replaces the exclude list, so add to it.
+    ExUnit.configure(exclude: [:legacy_mock | ExUnit.configuration()[:exclude]])
 
   _ ->
     :ok
