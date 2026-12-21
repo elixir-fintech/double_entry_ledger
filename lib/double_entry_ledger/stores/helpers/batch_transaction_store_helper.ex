@@ -856,6 +856,16 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
        when reason != :no_entries_provided,
        do: {:dead_letter, nil, nil}
 
+  # A command the fold refuses (unbalanced entries, a balance limit, an
+  # unknown account) or an update whose entries do not fit its transaction
+  # is refused again on every retry: the single-command path rejects it as a
+  # changeset error and dead-letters it at once, and so does the batch.
+  defp compute_failure_outcome(%{reason: reason})
+       when reason in [:entry_count_mismatch, :entry_account_mismatch, :entry_type_changed] or
+              (is_tuple(reason) and
+                 elem(reason, 0) in [:unbalanced, :account_not_found, :balance_change_error]),
+       do: {:dead_letter, nil, nil}
+
   defp compute_failure_outcome(%{command: command, reason: reason}) do
     cs = Scheduling.build_schedule_retry_with_reason(command, reason_to_message(reason), :failed)
     retry_outcome(cs, command, reason)

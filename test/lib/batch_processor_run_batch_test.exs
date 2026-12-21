@@ -267,7 +267,7 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
 
     # ── 4. mixed: one good, one bad-fold (overdraft) ──────────────
 
-    test "two cmds, one fails fold (overdraft): 1 success persisted, 1 failure marked :failed",
+    test "two cmds, one fails fold (overdraft): 1 success persisted, 1 failure dead-lettered",
          %{instance: inst, accounts: [a1, a2, a3, a4]} do
       good = insert_balanced_command(inst, a1, a2, :posted)
       bad = insert_overdraft_command(inst, a3, a4)
@@ -290,15 +290,44 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # Bad cmd: queue row :failed, retry_count UNCHANGED (legacy
-      # semantics — the bump happens at claim time, not on failure).
+      # Bad cmd: an overdraft is refused again on every retry, so it is
+      # dead-lettered at once, as on the single-command path, with its
+      # retry_count unchanged and no retry scheduled.
       bad_qi = Repo.get!(CommandQueueItem, bad.command_queue_item.id)
-      assert bad_qi.status == :failed
+      assert bad_qi.status == :dead_letter
       assert bad_qi.retry_count == retry_count_before
-      assert bad_qi.next_retry_after != nil
+      assert bad_qi.next_retry_after == nil
 
       # Failure error appended to errors array.
       assert length(bad_qi.errors) == 1
+    end
+
+    test "an unbalanced command is dead-lettered at once, as on the single-command path",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      attrs =
+        DoubleEntryLedger.CommandFixtures.transaction_command_attrs(
+          instance_address: inst.address,
+          source: "src",
+          source_idempk: "idempk-unbalanced-#{System.unique_integer([:positive])}",
+          payload: %TransactionData{
+            status: :posted,
+            entries: [
+              %{account_address: a1.address, amount: 100, currency: "EUR"},
+              %{account_address: a2.address, amount: 90, currency: "EUR"}
+            ]
+          }
+        )
+
+      {:ok, command} = CommandStore.create(attrs)
+      unbalanced = reload_command_with_qi(command.id)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([unbalanced])
+
+      assert failure.reason == {:unbalanced}
+      qi = Repo.get!(CommandQueueItem, unbalanced.command_queue_item.id)
+      assert qi.status == :dead_letter
+      assert qi.retry_count == 0
+      assert qi.next_retry_after == nil
     end
 
     test "emits a legacy-equivalent start/stop command span per command, tagged with :batch_size",
@@ -714,6 +743,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_count_mismatch
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "update referencing a different account yields :entry_account_mismatch",
@@ -737,6 +770,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_account_mismatch
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "update flipping an entry's debit/credit type yields :entry_type_changed",
@@ -762,6 +799,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_type_changed
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "same-batch create+update collision fails the update with :create_pending_in_batch",

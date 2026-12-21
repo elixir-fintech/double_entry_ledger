@@ -6,6 +6,11 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: with batching on, a transaction command the batch refused for
+  unbalanced entries, a balance limit or an unknown account, or an update
+  whose entries did not fit its transaction, was retried with backoff until
+  it ran out of retries, although every retry was refused the same way. It
+  is now dead-lettered at once, as on the single-command path.
 - Fixed: the `[:double_entry_ledger, :command, :idempotency_hit]` event
   always carried `instance_id: nil`, so metrics or handlers split by
   instance lost every duplicate a synchronous transaction command hit. It now

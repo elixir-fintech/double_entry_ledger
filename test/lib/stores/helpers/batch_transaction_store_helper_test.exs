@@ -1147,7 +1147,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       [_plan] =
         BatchTransactionStoreHelper.write_failures(
-          [%{command: command, reason: {:unbalanced}}],
+          [%{command: command, reason: {:transformer_error, :no_entries_provided}}],
           Repo,
           DateTime.utc_now()
         )
@@ -1166,14 +1166,17 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       assert count(CommandQueueItem) == qi_before
     end
 
-    # ── 2. single :unbalanced failure ─────────────────────────────────
+    # ── 2. single retryable failure ──────────────────────────────────
+    #
+    # A create with no entries is the one failure the batch retries, as the
+    # single-command path does; every fold failure is dead-lettered (below).
 
-    test "single :unbalanced failure marks queue row :failed, leaves retry_count untouched, sets future next_retry_after, appends one error",
+    test "single retryable failure marks queue row :failed, leaves retry_count untouched, sets future next_retry_after, appends one error",
          ctx do
       [command] = insert_commands(ctx, 1, :posted)
       now = DateTime.utc_now()
 
-      failure = %{command: command, reason: {:unbalanced}}
+      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
 
       [_plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, now)
 
@@ -1189,14 +1192,29 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       assert length(qi.errors) == 1
       [%{"message" => message, "inserted_at" => _}] = qi.errors
-      assert is_binary(message)
+      assert String.contains?(message, "no_entries_provided")
+    end
+
+    test "single :unbalanced failure is dead-lettered at once with retries left", ctx do
+      [command] = insert_commands(ctx, 1, :posted)
+
+      failure = %{command: command, reason: {:unbalanced}}
+
+      [plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, DateTime.utc_now())
+
+      assert plan.status == :dead_letter
+      qi = reload_qi(command.command_queue_item.id)
+      assert qi.status == :dead_letter
+      assert qi.retry_count == command.command_queue_item.retry_count
+      assert qi.next_retry_after == nil
+      [%{"message" => message}] = qi.errors
       assert String.contains?(message, "balance")
     end
 
     test "retry branch lets the database compute next_retry_after from the delay", ctx do
       [command] = insert_commands(ctx, 1, :posted)
 
-      failure = %{command: command, reason: {:unbalanced}}
+      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
 
       [plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, DateTime.utc_now())
 
@@ -1261,7 +1279,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
     # ── 3. single :balance_change_error failure ──────────────────────
 
-    test "single :balance_change_error failure produces an error map carrying field+message",
+    test "single :balance_change_error failure is dead-lettered with an error carrying field+message",
          ctx do
       [command] = insert_commands(ctx, 1, :posted)
       now = DateTime.utc_now()
@@ -1275,8 +1293,8 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       qi = reload_qi(command.command_queue_item.id)
 
-      assert qi.status == :failed
-      # Legacy: failure mark does NOT bump retry_count.
+      assert qi.status == :dead_letter
+      assert qi.next_retry_after == nil
       assert qi.retry_count == command.command_queue_item.retry_count
 
       assert length(qi.errors) == 1
@@ -1303,7 +1321,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       # Reload so the writer sees the bumped retry_count.
       command = reload_command_with_qi(command.id)
 
-      failure = %{command: command, reason: {:unbalanced}}
+      failure = %{command: command, reason: {:transformer_error, :no_entries_provided}}
 
       [_plan] = BatchTransactionStoreHelper.write_failures([failure], Repo, now)
 
@@ -1324,7 +1342,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
     # ── 5. multiple failures, one with pre-existing errors ───────────
 
-    test "multiple failures: each row updated; pre-existing errors entry preserved alongside new",
+    test "multiple fold failures: each row dead-lettered; pre-existing errors entry preserved alongside new",
          ctx do
       [c1, c2, c3] = insert_commands(ctx, 3, :posted)
       now = DateTime.utc_now()
@@ -1349,19 +1367,19 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
       qi2 = reload_qi(c2.command_queue_item.id)
       qi3 = reload_qi(c3.command_queue_item.id)
 
-      assert qi1.status == :failed
-      assert qi2.status == :failed
-      assert qi3.status == :failed
+      # A fold failure is refused again on every retry, so each is
+      # dead-lettered at once, with its retry_count unchanged.
+      assert qi1.status == :dead_letter
+      assert qi2.status == :dead_letter
+      assert qi3.status == :dead_letter
 
-      # Legacy: failure mark does NOT bump retry_count for any row.
       assert qi1.retry_count == c1.command_queue_item.retry_count
       assert qi2.retry_count == c2.command_queue_item.retry_count
       assert qi3.retry_count == c3.command_queue_item.retry_count
 
-      # Each row has a future next_retry_after.
-      assert DateTime.compare(qi1.next_retry_after, now) == :gt
-      assert DateTime.compare(qi2.next_retry_after, now) == :gt
-      assert DateTime.compare(qi3.next_retry_after, now) == :gt
+      assert qi1.next_retry_after == nil
+      assert qi2.next_retry_after == nil
+      assert qi3.next_retry_after == nil
 
       # qi1 / qi3 had no pre-existing errors → exactly one new entry.
       assert length(qi1.errors) == 1
@@ -1400,7 +1418,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelperTest do
 
       [_plan] =
         BatchTransactionStoreHelper.write_failures(
-          [%{command: command, reason: {:unbalanced}}],
+          [%{command: command, reason: {:transformer_error, :no_entries_provided}}],
           Repo,
           now
         )
