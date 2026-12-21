@@ -26,8 +26,17 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
   """
   def committed_ledger_address do
     address = "race:" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
-    on_exit(fn -> delete_committed_ledger(address) end)
+    delete_ledger_on_exit(address)
     address
+  end
+
+  @doc """
+  Registers the delete of the ledger at `address` as an `on_exit`. For a
+  ledger whose address is given, such as the one a feature's Background
+  creates; the sweep in `test_helper.exs` must know that address too.
+  """
+  def delete_ledger_on_exit(address) do
+    on_exit(fn -> delete_committed_ledger(address) end)
   end
 
   @doc """
@@ -57,13 +66,28 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
   rolls back.
   """
   def create_without_commit(process) do
+    {task, result} = run_without_commit(process)
+    assert {:ok, _transaction, _command} = result
+    task
+  end
+
+  @doc """
+  `create_without_commit/1` for an enqueue, which returns `{:ok, command}`.
+  Returns the task and the command.
+  """
+  def enqueue_without_commit(enqueue) do
+    {task, result} = run_without_commit(enqueue)
+    assert {:ok, command} = result
+    {task, command}
+  end
+
+  defp run_without_commit(process) do
     test = self()
 
     task =
       run_unboxed(fn ->
         Repo.transaction(fn ->
-          {:ok, _transaction, _command} = process.()
-          send(test, {:created, self()})
+          send(test, {:uncommitted, self(), process.()})
 
           receive do
             :commit -> :ok
@@ -72,11 +96,14 @@ defmodule DoubleEntryLedger.CommittedLedgerFixtures do
       end)
 
     pid = task.pid
-    assert_receive {:created, ^pid}, 5_000
-    task
+    assert_receive {:uncommitted, ^pid, result}, 5_000
+    {task, result}
   end
 
-  @doc "Commits the outer transaction of `create_without_commit/1`."
+  @doc """
+  Commits the outer transaction of `create_without_commit/1` or
+  `enqueue_without_commit/1`.
+  """
   def commit_create(task) do
     send(task.pid, :commit)
     assert {:ok, :ok} = Task.await(task, 5_000)

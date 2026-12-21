@@ -158,8 +158,10 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.AvailableBalancesSteps do
   end
 
   # An update without a named update idempotency key gets a fresh one,
-  # so it never collides with an earlier update.
-  defp update_params(context, payload, update_idempk \\ Ecto.UUID.generate()) do
+  # so it never collides with an earlier update. Public for
+  # `ConcurrencyControlSteps`, whose clients post through the same params.
+  @doc false
+  def update_params(context, payload, update_idempk \\ Ecto.UUID.generate()) do
     Map.merge(context.transaction_key, %{
       "action" => "update_transaction",
       "instance_address" => context.instance.address,

@@ -1,4 +1,4 @@
-@wip @committed_ledger
+@committed_ledger
 Feature: Concurrency control
   Several clients can write to the same accounts at once. Each writer
   locks the accounts it touches before it reads their balances, so

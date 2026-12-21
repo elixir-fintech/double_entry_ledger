@@ -31,7 +31,8 @@ Ecto.Adapters.SQL.Sandbox.mode(DoubleEntryLedger.Repo, :manual)
 # `DoubleEntryLedger.LeaseFixtures.committed_lease/3` and
 # `DoubleEntryLedger.CommittedLedgerFixtures` create instances OUTSIDE the
 # sandbox so a second connection can contend for a row lock, and delete them in
-# an `on_exit`.
+# an `on_exit`. Features tagged `@committed_ledger` do the same with the ledger
+# their Background creates, "cucumber:ledger".
 # A run aborted between those two points would otherwise leave rows that every
 # later test can see. Sweeping before and after the suite is idempotent and
 # self-healing in both directions, so a leak from an aborted run cannot poison
@@ -60,11 +61,13 @@ defmodule DoubleEntryLedger.LeaseProbeSweep do
     # Children first (see `CommittedLedgerFixtures.delete_ledgers/3`): one
     # leaked child row would make a later DELETE raise a foreign key violation
     # HERE, at load time, and the whole suite would fail to start. Lease probes
-    # leave only commands; `CommittedLedgerFixtures` leaves whole `race:` ledgers.
+    # leave only commands; `CommittedLedgerFixtures` and `@committed_ledger`
+    # features leave whole ledgers.
     DoubleEntryLedger.CommittedLedgerFixtures.delete_ledgers(
       conn,
       "(SELECT id FROM #{@prefix}.instances " <>
-        "WHERE address LIKE 'lease:probe:%' OR address LIKE 'race:%')",
+        "WHERE address LIKE 'lease:probe:%' OR address LIKE 'race:%' " <>
+        "OR address = 'cucumber:ledger')",
       []
     )
 
