@@ -121,53 +121,51 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreTest do
 
     # Between an update's read of the transaction and its write, another
     # writer can post or archive it. The update then holds a `:pending`
-    # struct of a final transaction. `build_update/5` reloads the accounts,
-    # so their versions are fresh and do not stop it; the second hold on the
-    # same accounts keeps their pending balances high enough to pass the
-    # balance checks as well. The write itself must refuse a transaction
-    # that is no longer pending, as a stale entry, so the caller retries and
-    # then finds the transaction final.
-    test "an update holding a pending struct of a transaction posted meanwhile is stale",
+    # struct of a final transaction, whose hold is gone from the accounts'
+    # pending balances. `build_update/5` reads the status again once it has
+    # the account locks, so the update is refused for the transaction's
+    # state, not for a balance. The write-time guard behind that read is
+    # covered by `DoubleEntryLedger.Occ.FinalizedUpdateRaceTest`.
+    test "an update holding a pending struct of a transaction posted meanwhile is refused for its state",
          ctx do
-      %{transaction: stale} = create_transaction(ctx, :pending)
-      create_transaction(ctx, :pending)
-      {:ok, _changes} = update_transaction(stale, %{status: :posted})
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :posted})
       balances = balances(ctx)
 
-      assert {:error, :transaction, %Ecto.StaleEntryError{}, _changes} =
-               update_transaction(stale, %{status: :posted})
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, %{status: :posted})
 
+      assert errors == [status: {"cannot update when in :posted state", []}]
       assert balances(ctx) == balances
-      assert Repo.get!(Transaction, stale.id).status == :posted
+      assert Repo.get!(Transaction, outdated.id).status == :posted
     end
 
-    test "an update holding a pending struct of a transaction archived meanwhile is stale",
+    test "an update holding a pending struct of a transaction archived meanwhile is refused for its state",
          ctx do
-      %{transaction: stale} = create_transaction(ctx, :pending)
-      create_transaction(ctx, :pending)
-      {:ok, _changes} = update_transaction(stale, %{status: :archived})
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :archived})
       balances = balances(ctx)
 
-      assert {:error, :transaction, %Ecto.StaleEntryError{}, _changes} =
-               update_transaction(stale, %{status: :posted})
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, %{status: :posted})
 
+      assert errors == [status: {"cannot update when in :archived state", []}]
       assert balances(ctx) == balances
-      assert Repo.get!(Transaction, stale.id).status == :archived
+      assert Repo.get!(Transaction, outdated.id).status == :archived
     end
 
-    # An edit changes the entries only, not the transaction row. The guard
-    # must still run for it.
-    test "an edit holding a pending struct of a transaction posted meanwhile is stale", ctx do
-      %{transaction: stale} = create_transaction(ctx, :pending)
-      create_transaction(ctx, :pending)
-      {:ok, _changes} = update_transaction(stale, %{status: :posted})
+    test "an edit holding a pending struct of a transaction posted meanwhile is refused for its state",
+         ctx do
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :posted})
       balances = balances(ctx)
 
-      assert {:error, :transaction, %Ecto.StaleEntryError{}, _changes} =
-               update_transaction(stale, pending_edit(ctx, 50))
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, pending_edit(ctx, 50))
 
+      assert errors == [status: {"cannot update when in :posted state", []}]
       assert balances(ctx) == balances
-      assert Repo.get!(Transaction, stale.id).status == :posted
+      assert Repo.get!(Transaction, outdated.id).status == :posted
     end
   end
 

@@ -237,6 +237,16 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
     lock_accounts_where(dynamic([a], a.id in subquery(entry_accounts)))
   end
 
+  defp current_status(transaction_id) do
+    Repo.one!(
+      from(t in Transaction,
+        prefix: ^@schema_prefix,
+        where: t.id == ^transaction_id,
+        select: t.status
+      )
+    )
+  end
+
   defp lock_accounts_where(condition) do
     Repo.all(
       from(a in Account,
@@ -355,12 +365,15 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   It locks the accounts of the transaction's stored entries (`lock_accounts/1`) before reloading
   the entries and accounts, so the balances it writes are the latest committed ones.
 
-  The transaction itself is not reloaded: it may have been posted or archived since the caller read
-  it. Its UPDATE therefore only matches a transaction that is still pending, and raises
-  `Ecto.StaleEntryError` otherwise; the accounts' `lock_version` check stays as a backstop against
-  a writer that changes an account without taking the lock. The error is returned as an error
-  tuple, which becomes an `Ecto.Multi.failure()` for the caller to handle; the OCC retry then reads
-  the transaction again.
+  The transaction may have been posted or archived since the caller read it, so its status is read
+  again under those locks, before any balance is checked. Every writer that posts or archives a
+  transaction holds the locks of its accounts, so the status is current until this one is done.
+
+  Two checks stay as a backstop against a writer that does not take the locks: the UPDATE only
+  matches a transaction that is still pending, and the accounts' `lock_version` must not have moved.
+  Either raises `Ecto.StaleEntryError` otherwise. The error is returned as an error tuple, which
+  becomes an `Ecto.Multi.failure()` for the caller to handle; the OCC retry then reads the
+  transaction again.
 
   A transaction that is already `:posted` or `:archived` is not updated: the step fails with the
   changeset of `Transaction.finalized_changeset/2`, which carries the status error.
@@ -391,7 +404,12 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
       # Before the preload: the cascade below updates the accounts in the
       # order the preload returns the entries.
       lock_transaction_accounts(transaction.id)
-      transaction = Repo.preload(transaction, [entries: :account], force: true)
+
+      # After the locks: a writer they waited for may have finalized the
+      # transaction, and released its hold from the pending balances.
+      transaction =
+        %{transaction | status: current_status(transaction.id)}
+        |> Repo.preload([entries: :account], force: true)
 
       try do
         transaction

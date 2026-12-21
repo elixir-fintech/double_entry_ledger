@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: when two clients finalized the same pending transaction at once,
+  the second was refused for the wrong reason if the accounts held no other
+  pending amount to cover it: a balance error on a queued command, and a
+  changeset with no errors, or only `entries: "can't be blank"`, from
+  `CommandApi`. It now gets `cannot update when in :posted state` (or
+  `:archived`), without a retry. Balances were never affected.
 - Fixed: with batching on, a transaction command the batch refused for
   unbalanced entries, a balance limit or an unknown account, or an update
   whose entries did not fit its transaction, was retried with backoff until
