@@ -32,7 +32,7 @@ defmodule DoubleEntryLedger.Occ.DeadlockTest do
   a writer that locks in id order and holds only the lower account; the
   writer under test then starts, and the probe goes on to lock the higher
   one. A writer under test that takes the higher account first closes a
-  cycle. The two accounts are inserted higher id first, and the pending
+  cycle. Of the two accounts, a scan meets the higher id first, and the pending
   transaction lists them in that order, so without its own ordered lock the
   batch (by physical order, under a hash-join plan the test fixes) and the
   update (by preload order) do.
@@ -268,17 +268,29 @@ defmodule DoubleEntryLedger.Occ.DeadlockTest do
     |> Enum.map(& &1.account)
   end
 
-  # A debit asset and a credit liability with random ids, committed in one
-  # transaction with the higher id inserted first, so a sequential scan meets
-  # the higher id first.
+  # A debit asset and a credit liability, committed, of which a sequential scan
+  # meets the higher id first. Inserting the higher id first usually places it
+  # first, but PostgreSQL may put a later row into space freed earlier in the
+  # table. So four accounts go in, highest id first, and the pair is two
+  # neighbours that did land in that order: one such jump leaves at least one.
   defp committed_pair_higher_id_first(%{instance: instance}) do
-    [lower_id, higher_id] = Enum.sort([Ecto.UUID.generate(), Ecto.UUID.generate()])
+    ids = Enum.sort(Enum.map(1..4, fn _ -> Ecto.UUID.generate() end), :desc)
+    kinds = Stream.cycle(asset: :debit, liability: :credit)
 
-    Sandbox.unboxed_run(Repo, fn ->
-      higher = insert_account(instance, higher_id, :asset, :debit)
-      lower = insert_account(instance, lower_id, :liability, :credit)
-      %{higher: higher, lower: lower}
-    end)
+    accounts =
+      Sandbox.unboxed_run(Repo, fn ->
+        Enum.map(Enum.zip(ids, kinds), fn {id, {type, normal_balance}} ->
+          insert_account(instance, id, type, normal_balance)
+        end)
+      end)
+
+    pair =
+      accounts
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.find(&(in_physical_order(&1) == &1))
+
+    assert [higher, lower] = pair
+    %{higher: higher, lower: lower}
   end
 
   defp insert_account(instance, id, type, normal_balance) do
