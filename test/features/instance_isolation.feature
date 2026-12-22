@@ -1,4 +1,3 @@
-@wip
 Feature: Instance isolation
   Every instance owns its accounts, transactions, commands, and
   idempotency keys. Identical addresses in different instances are
@@ -47,7 +46,7 @@ Feature: Instance isolation
   Scenario: Idempotency keys are scoped per instance
     The same source and idempotency key can be used independently in
     two different instances.
-    When I enqueue a create transaction command for instance "acme:ledger" from "checkout" with idempotency key "order-1" with entries:
+    Given I enqueue a create transaction command for instance "acme:ledger" from "checkout" with idempotency key "order-1" with entries:
       | account       | amount | currency |
       | cash:eur      | 10000  | EUR      |
       | capital:eur   | 10000  | EUR      |
@@ -55,15 +54,24 @@ Feature: Instance isolation
       | account       | amount | currency |
       | cash:eur      | 5000   | EUR      |
       | capital:eur   | 5000   | EUR      |
-    Then both commands are stored
+    When the command queue processes the commands of instance "acme:ledger"
+    And the command queue processes the commands of instance "globex:ledger"
+    Then both commands are processed
+    And the posted balance of "cash:eur" in instance "acme:ledger" is 20000
+    And the posted balance of "cash:eur" in instance "globex:ledger" is 5000
 
   Scenario: Processing one instance's queue leaves the other untouched
     Given I enqueue a create transaction command for instance "globex:ledger" from "billing" with idempotency key "pay-1" with entries:
       | account       | amount | currency |
       | cash:eur      | 5000   | EUR      |
       | capital:eur   | 5000   | EUR      |
+    And I enqueue a create transaction command for instance "acme:ledger" from "billing" with idempotency key "pay-2" with entries:
+      | account       | amount | currency |
+      | cash:eur      | 3000   | EUR      |
+      | capital:eur   | 3000   | EUR      |
     When the command queue processes the commands of instance "globex:ledger"
     Then the posted balance of "cash:eur" in instance "globex:ledger" is 5000
+    And the command of instance "acme:ledger" is still pending
     And the posted balance of "cash:eur" in instance "acme:ledger" is 10000
 
   Scenario: A command cannot be fetched through another instance's address

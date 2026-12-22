@@ -299,6 +299,33 @@ defmodule DoubleEntryLedger.TransactionTest do
     end
   end
 
+  describe "changeset/3" do
+    setup [:create_instance, :create_accounts]
+
+    # An update may change an entry's amount, not its account: an entry on
+    # an account outside the transaction must be rejected, not crash.
+    test "an entry moved to an account not in the transaction is rejected", ctx do
+      %{transaction: trx, accounts: [acc1, acc2, acc3, _]} = create_pending_transaction(ctx)
+      trx = Repo.preload(trx, [entries: :account], force: true)
+      moved = Enum.find(trx.entries, &(&1.account_id == acc1.id))
+      kept = Enum.find(trx.entries, &(&1.account_id == acc2.id))
+
+      attrs = %{
+        status: :pending,
+        entries: [
+          %{account_id: acc3.id, value: moved.value, type: moved.type},
+          %{account_id: acc2.id, value: kept.value, type: kept.type}
+        ]
+      }
+
+      changeset = Transaction.changeset(trx, attrs, :pending_to_pending)
+      errors = Ecto.Changeset.traverse_errors(changeset, fn {message, _opts} -> message end)
+
+      refute changeset.valid?
+      assert %{account_id: ["cannot change the account of an entry"]} in errors.entries
+    end
+  end
+
   describe "validate_posted_state_transition/1" do
     setup [:create_instance, :create_accounts]
 

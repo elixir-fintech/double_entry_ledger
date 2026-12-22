@@ -162,12 +162,15 @@ defmodule DoubleEntryLedger.Instance do
 
   ## Returns
 
-  * An Ecto.Changeset that will fail if the instance has accounts or transactions
+  * An Ecto.Changeset that will fail if the instance holds any recorded data
 
   ## Constraints
 
-  * No associated accounts allowed
-  * No associated transactions allowed
+  No accounts, transactions, commands, journal events, idempotency keys,
+  queue items or pending transaction lookups may reference the instance.
+  Postgres reports only the first reference it finds, so each one maps to
+  its own error, all with the message "are still associated with this
+  entry". The instance's ledger lease is deleted with it.
 
   ## Examples
 
@@ -188,7 +191,19 @@ defmodule DoubleEntryLedger.Instance do
     |> change()
     |> no_assoc_constraint(:transactions)
     |> no_assoc_constraint(:accounts)
-    |> foreign_key_constraint(:commands, name: "commands_instance_id_fkey")
+    |> still_referenced_by(:commands)
+    |> still_referenced_by(:journal_events)
+    |> still_referenced_by(:idempotency_keys)
+    |> still_referenced_by(:command_queue_items)
+    |> still_referenced_by(:pending_transaction_lookup)
+  end
+
+  # `no_assoc_constraint/3` needs a `has_many`; these tables have none.
+  defp still_referenced_by(changeset, table) do
+    foreign_key_constraint(changeset, table,
+      name: "#{table}_instance_id_fkey",
+      message: "are still associated with this entry"
+    )
   end
 
   @doc """

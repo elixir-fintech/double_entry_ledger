@@ -1,4 +1,3 @@
-@wip
 Feature: Event sourcing and audit trail
   Commands are the write-ahead log; journal events are the append-only
   business record: the library only ever inserts them, never updates
@@ -25,6 +24,7 @@ Feature: Event sourcing and audit trail
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
     And I post the pending transaction
     Then the ledger instance has 4 journal events
+    And the latest journal event links the command to its transaction
 
   Scenario: Later activity leaves earlier journal events untouched
     Given I create a pending transaction of 20000 EUR between "cash:eur" and "capital:eur"
@@ -62,13 +62,14 @@ Feature: Event sourcing and audit trail
       | cash:eur      | 25000  | EUR      |
       | capital:eur   | 25000  | EUR      |
     Then the account "cash:eur" has 2 balance history entries
+    And the latest balance history entry of "cash:eur" shows a pending debit of 25000
 
   Scenario: A rejected command writes no journal event
     When I attempt to create a posted transaction with entries:
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |
       | capital:eur   | 90000  | EUR      |
-    Then the transaction is rejected
+    Then the transaction is rejected with an error containing "equal debit and credit"
     And the ledger instance has 2 journal events
 
   Scenario: Processing leaves the stored command untouched

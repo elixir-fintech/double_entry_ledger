@@ -1,5 +1,4 @@
 ExUnit.start(formatters: [ExUnit.CLIFormatter])
-ExUnit.configure(only_failures: true)
 
 # Feature files tagged @wip are executable specifications whose step
 # definitions have not been implemented yet. They are compiled only when
@@ -20,7 +19,8 @@ case System.get_env("INSERT_PATH") do
     # the insert_all path uses additional Repo.all + Repo.update_all
     # calls which the existing mocks don't cover. Skip under
     # insert_all and rely on the equivalence script for coverage.
-    ExUnit.configure(exclude: [:legacy_mock])
+    # `ExUnit.configure/1` replaces the exclude list, so add to it.
+    ExUnit.configure(exclude: [:legacy_mock | ExUnit.configuration()[:exclude]])
 
   _ ->
     :ok
@@ -28,12 +28,15 @@ end
 
 Ecto.Adapters.SQL.Sandbox.mode(DoubleEntryLedger.Repo, :manual)
 
-# `DoubleEntryLedger.LeaseFixtures.committed_lease/3` creates instances OUTSIDE
-# the sandbox so a second connection can contend for a lease row lock, and
-# deletes them in an `on_exit`. A run aborted between those two points would
-# otherwise leave rows that every later test can see. Sweeping before and after
-# the suite is idempotent and self-healing in both directions, so a leak from an
-# aborted run cannot poison the next one.
+# `DoubleEntryLedger.LeaseFixtures.committed_lease/3` and
+# `DoubleEntryLedger.CommittedLedgerFixtures` create instances OUTSIDE the
+# sandbox so a second connection can contend for a row lock, and delete them in
+# an `on_exit`. Features tagged `@committed_ledger` do the same with the ledger
+# their Background creates, "cucumber:ledger".
+# A run aborted between those two points would otherwise leave rows that every
+# later test can see. Sweeping before and after the suite is idempotent and
+# self-healing in both directions, so a leak from an aborted run cannot poison
+# the next one.
 #
 # A plain Postgrex connection, not `Repo`: the sandbox is in :manual mode here,
 # so `Repo` has no connection checked out, and the delete has to commit anyway.
@@ -55,24 +58,16 @@ defmodule DoubleEntryLedger.LeaseProbeSweep do
 
     Postgrex.query!(conn, "SET lock_timeout = '5s'", [])
 
-    # Commands first: `commands.instance_id` is `on_delete: :nothing`, so one
-    # leaked `LeaseFixtures.committed_command/2` row would make the instance
-    # DELETE below raise a foreign key violation HERE, at load time, and the
-    # whole suite would fail to start. Queue items cascade from commands.
-    Postgrex.query!(
+    # Children first (see `CommittedLedgerFixtures.delete_ledgers/3`): one
+    # leaked child row would make a later DELETE raise a foreign key violation
+    # HERE, at load time, and the whole suite would fail to start. Lease probes
+    # leave only commands; `CommittedLedgerFixtures` and `@committed_ledger`
+    # features leave whole ledgers.
+    DoubleEntryLedger.CommittedLedgerFixtures.delete_ledgers(
       conn,
-      """
-      DELETE FROM #{@prefix}.commands
-      WHERE instance_id IN (
-        SELECT id FROM #{@prefix}.instances WHERE address LIKE 'lease:probe:%'
-      )
-      """,
-      []
-    )
-
-    Postgrex.query!(
-      conn,
-      "DELETE FROM #{@prefix}.instances WHERE address LIKE 'lease:probe:%'",
+      "(SELECT id FROM #{@prefix}.instances " <>
+        "WHERE address LIKE 'lease:probe:%' OR address LIKE 'race:%' " <>
+        "OR address = 'cucumber:ledger')",
       []
     )
 

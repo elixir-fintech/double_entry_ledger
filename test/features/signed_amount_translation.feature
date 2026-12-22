@@ -1,4 +1,3 @@
-@wip
 Feature: Signed amount translation
   Callers submit signed amounts rather than debits and credits: a
   positive amount adds value to the account, a negative amount removes
@@ -63,7 +62,7 @@ Feature: Signed amount translation
     And the posted balance of "sales:eur" is 80000
     And the posted balance of "tax:eur" is 20000
 
-  Scenario: Both accounts of a two-sided transfer move by the same magnitude
+  Scenario: A second capital injection raises the asset and the equity by the same amount
     Given I create a posted transaction with entries:
       | account       | amount | currency |
       | cash:eur      | 100000 | EUR      |

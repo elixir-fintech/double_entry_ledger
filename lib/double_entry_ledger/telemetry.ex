@@ -184,6 +184,23 @@ defmodule DoubleEntryLedger.Telemetry do
   end
 
   @doc """
+  Emits a command idempotency hit for `command_map`, whose key was refused
+  in `instance_id`. Every path that refuses a duplicate (synchronous, queue
+  worker, batch) reports it through here, so the metadata is the same
+  whichever path caught it.
+  """
+  @spec command_idempotency_hit(map(), Ecto.UUID.t() | nil, map() | nil) :: :ok
+  def command_idempotency_hit(command_map, instance_id, trace_context) do
+    command_idempotency_hit(%{
+      action: command_map.action,
+      instance_id: instance_id,
+      source: command_map.source,
+      source_idempk: command_map.source_idempk,
+      trace_context: trace_context
+    })
+  end
+
+  @doc """
   Emits an OCC retry event.
 
   ## Metadata

@@ -1,4 +1,3 @@
-@wip
 Feature: Account updates and deletion
   Accounts can have their descriptive fields (name, description,
   context) updated, but their identity — address, type, currency,
@@ -39,7 +38,7 @@ Feature: Account updates and deletion
 
   Scenario: Updating an account that does not exist fails
     When I update the account "ghost:eur" description to "nothing"
-    Then the account update fails
+    Then the account update fails with "Account does not exist"
 
   Scenario: An account without transactions can be deleted
     Given an equity account "capital:eur" in EUR
@@ -51,5 +50,5 @@ Feature: Account updates and deletion
     Given an equity account "capital:eur" in EUR
     And I create a posted transaction of 10000 EUR between "cash:eur" and "capital:eur"
     When I delete the account "cash:eur"
-    Then the account deletion is rejected
+    Then the account deletion is rejected for "entries"
     And the account "cash:eur" still exists

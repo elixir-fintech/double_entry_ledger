@@ -4,6 +4,7 @@ defmodule DoubleEntryLedger.InstanceTest do
   """
   use DoubleEntryLedger.RepoCase
 
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.{Instance, Repo}
 
   import DoubleEntryLedger.AccountFixtures
@@ -82,6 +83,40 @@ defmodule DoubleEntryLedger.InstanceTest do
                     [constraint: :no_assoc, constraint_name: _]}
                ]
              } = changeset
+    end
+
+    # An idempotency key is the one record besides an account or a
+    # transaction that can exist without a command, whose foreign key
+    # Postgres would otherwise report first.
+    test "it can't be deleted for instance with only an idempotency key", %{instance: inst} do
+      key_map = %{action: :create_transaction, source: "s", source_idempk: "k"}
+      Repo.insert!(IdempotencyKey.changeset(inst.id, key_map))
+
+      assert {:error, changeset} = Repo.delete(Instance.delete_changeset(inst))
+
+      assert %Ecto.Changeset{
+               valid?: false,
+               errors: [
+                 idempotency_keys:
+                   {"are still associated with this entry",
+                    [constraint: :foreign, constraint_name: "idempotency_keys_instance_id_fkey"]}
+               ]
+             } = changeset
+    end
+
+    # Postgres reports only the first foreign key a delete violates, so
+    # every one that can refuse the delete must map to a changeset error.
+    test "it maps every foreign key that can refuse the delete", %{instance: inst} do
+      %{rows: rows} =
+        Repo.query!(
+          "SELECT conname FROM pg_constraint WHERE contype = 'f' AND confdeltype <> 'c' AND confrelid = $1::text::regclass ORDER BY conname",
+          ["#{Instance.__schema__(:prefix)}.instances"]
+        )
+
+      blocking = List.flatten(rows)
+      mapped = Enum.map(Instance.delete_changeset(inst).constraints, & &1.constraint)
+
+      assert blocking -- mapped == []
     end
   end
 

@@ -32,7 +32,15 @@ defmodule DoubleEntryLedger.Stores.CommandStoreHelper do
   """
   import Ecto.Query, only: [from: 2]
 
-  alias DoubleEntryLedger.{Account, Command, Entry, PendingTransactionLookup, Transaction}
+  alias DoubleEntryLedger.{
+    Account,
+    Command,
+    Entry,
+    JournalEvent,
+    PendingTransactionLookup,
+    Transaction
+  }
+
   alias DoubleEntryLedger.Command.{AccountCommandMap, TransactionCommandMap}
   alias DoubleEntryLedger.Repo.Proxy, as: Repo
   alias DoubleEntryLedger.Workers.CommandWorker.UpdateCommandError
@@ -126,6 +134,12 @@ defmodule DoubleEntryLedger.Stores.CommandStoreHelper do
   and returns its associated transaction. Used primarily when processing update events
   to locate the original transaction to modify.
 
+  A pending transaction is found through its `PendingTransactionLookup` row. That row is deleted
+  when the transaction is posted or archived, and a transaction created as posted never has one,
+  so when there is no row the create's journal event is searched for a posted or archived
+  transaction. Such a transaction is returned as well: updating it fails with the status error of
+  `Transaction.finalized_changeset/2`. A lookup row never runs the second query.
+
   ## Parameters
 
   * `update_command` - A Command struct containing source, source_idempk, and instance_id
@@ -149,7 +163,23 @@ defmodule DoubleEntryLedger.Stores.CommandStoreHelper do
           create_command: create_command,
           update_command: command
 
+      nil ->
+        finalized_transaction_or_raise(command)
+
       _ ->
+        raise UpdateCommandError,
+          create_command: nil,
+          update_command: command
+    end
+  end
+
+  @spec finalized_transaction_or_raise(Command.t()) :: {:ok, {Transaction.t(), Command.t() | nil}}
+  defp finalized_transaction_or_raise(command) do
+    case finalized_transaction_journal_event(command) do
+      %{transaction: transaction, command: create_command} ->
+        {:ok, {transaction, create_command}}
+
+      nil ->
         raise UpdateCommandError,
           create_command: nil,
           update_command: command
@@ -195,7 +225,7 @@ defmodule DoubleEntryLedger.Stores.CommandStoreHelper do
     end)
   end
 
-  @spec pending_transaction_lookup(Command.t()) :: PendingTransactionLookup.t()
+  @spec pending_transaction_lookup(Command.t()) :: PendingTransactionLookup.t() | nil
   defp pending_transaction_lookup(%{
          instance_id: iid,
          command_map: %{source: s, source_idempk: sidpk}
@@ -204,6 +234,29 @@ defmodule DoubleEntryLedger.Stores.CommandStoreHelper do
       where: ptl.instance_id == ^iid and ptl.source == ^s and ptl.source_idempk == ^sidpk,
       limit: 1,
       preload: [command: :command_queue_item, transaction: [entries: :account]]
+    )
+    |> Repo.one()
+  end
+
+  # The create's journal event with its transaction, when that transaction is
+  # posted or archived. The filter matches the expression index
+  # `idx_journal_events_create_transaction_triple_expr`.
+  @spec finalized_transaction_journal_event(Command.t()) :: JournalEvent.t() | nil
+  defp finalized_transaction_journal_event(%{
+         instance_id: iid,
+         command_map: %{source: s, source_idempk: sidpk}
+       }) do
+    from(je in JournalEvent,
+      join: t in assoc(je, :transaction),
+      left_join: c in assoc(je, :command),
+      where:
+        je.instance_id == ^iid and
+          fragment("(?->>'action') = 'create_transaction'", je.command_map) and
+          fragment("(?->>'source') = ?", je.command_map, ^s) and
+          fragment("(?->>'source_idempk') = ?", je.command_map, ^sidpk) and
+          t.status in [:posted, :archived],
+      limit: 1,
+      preload: [transaction: t, command: c]
     )
     |> Repo.one()
   end

@@ -1,4 +1,3 @@
-@wip
 Feature: Ledger lease ownership
   Each ledger has one lease row in PostgreSQL. The lease owner is the
   only writer allowed to claim or complete that ledger's queued
@@ -32,81 +31,99 @@ Feature: Ledger lease ownership
 
   Scenario: An expired lease is taken over by another node
     When a node acquires the ledger lease
-    And the node dies without releasing the lease
-    And the lease expires
-    And another node acquires the same lease
+    And the lease expires without being released
+    And another node acquires the ledger lease
     Then the lease is granted
+    And the fencing token was incremented
     And a "lease acquired" telemetry event is emitted with takeover true
 
   Scenario: Commands left processing by a dead owner are rescheduled
-    Given an enqueued command that a dead node left in the processing state
-    When another node acquires the lease
-    Then the orphaned command is rescheduled
+    Given I enqueue 1 create transaction commands from "billing"
+    And the command was claimed by a node whose lease has since expired
+    When another node acquires the ledger lease
+    Then the command's queue item status is failed
+    And the command is due for retry at once
     And a "command recovered" telemetry event is emitted with reason "takeover"
 
   Scenario: A stale owner cannot overwrite its successor
-    Fencing proves ownership on every write: an owner whose lease has
-    been taken over fails its writes rather than corrupting the
-    successor's work.
-    Given a command claimed by a node that has lost its lease
-    When the stale node tries to complete the command
-    Then the write is fenced out
-    And the command's queue item is untouched by the stale node
+    Given I enqueue 1 create transaction commands from "billing"
+    And the command was claimed by a node whose lease another node has taken over
+    When the first node tries to complete the command
+    Then the write is refused because the lease is lost
+    And the command's queue item is unchanged
+    And the ledger instance has 0 transactions
+    When the new owner processes the command
+    Then the command's queue item status is processed
+    And the posted balance of "cash:eur" is 10000
 
-  Scenario: A processor that lost its lease stops without writing
-    Given a processor working under a lease that has been taken over
-    When the processor notices the loss
-    Then a "lease lost" telemetry event is emitted
-    And the processor writes nothing further
+  Scenario: A processor that loses its lease mid-command stops without writing
+    Given I enqueue 2 create transaction commands from "billing"
+    And a processor has claimed the first command
+    And another node has taken over the lease
+    When the processor tries to complete the command
+    Then a "lease lost" telemetry event is emitted with source "transaction"
+    And the processor stops
+    And the ledger instance has 0 transactions
+    And the second command is still pending
 
   Scenario: A drained ledger releases its lease
-    Given an enqueued create transaction command from "billing" with idempotency key "pay-1" with entries:
-      | account       | amount | currency |
-      | cash:eur      | 100000 | EUR      |
-      | capital:eur   | 100000 | EUR      |
-    And a node acquires the ledger lease
+    Given I enqueue 1 create transaction commands from "billing"
     When the command queue processes the ledger's commands
     Then the command's queue item status is processed
     And the lease is released with reason "drained"
 
+  @committed_ledger
   Scenario: Lease contention is reported rather than blocking
-    A writer waits for the lease row lock only up to the configured
-    lock timeout, then reports contention instead of blocking.
-    Given a transaction holding the lease row lock
+    A node taking over an expired lease waits for its row lock only up
+    to the configured lock timeout, then reports contention.
+    Given an expired lease whose row another connection has locked
     When a node tries to acquire the lease
     Then the acquisition reports contention
 
   Scenario: The lease covers queued commands only
     Synchronous processing takes no lease: it runs on the calling node
-    and is serialized against the queue owner only by account-level
-    optimistic concurrency control.
+    and is serialized against the queue owner only by the account locks.
     Given a node holds the ledger lease
     When I create a posted transaction of 100000 EUR between "cash:eur" and "capital:eur"
     Then the posted balance of "cash:eur" is 100000
-    And the node still holds the lease
+    And the ledger lease is unchanged
 
-  Scenario: A working processor renews its lease
-    Renewal pushes the expiry forward while the processor still owns
-    the ledger, so a long drain is not mistaken for a dead owner.
-    Given a processor holding the ledger lease
-    When the lease renewal interval passes
+  Scenario: Claiming a command extends the lease
+    Queue writes push the expiry forward, so a long drain is not
+    mistaken for a dead owner.
+    Given I enqueue 1 create transaction commands from "billing"
+    And a node holds the ledger lease
+    When the node claims the command
+    Then the lease expiry has moved forward
+    And no "lease renewed" telemetry event was emitted
+
+  Scenario: A processor between two commands renews its lease
+    Given I enqueue 2 create transaction commands from "billing"
+    And a processor is between the two commands
+    When its lease renewal comes due
     Then a "lease renewed" telemetry event is emitted
     And the lease expiry has moved forward
     And the fencing token is unchanged
 
-  Scenario: A processor that loses its lease at renewal stops
-    Given a processor holding the ledger lease
+  Scenario: A processor that finds its lease lost at renewal stops
+    Given I enqueue 2 create transaction commands from "billing"
+    And a processor is between the two commands
     And another node has taken over the lease
-    When the lease renewal interval passes
+    When its lease renewal comes due
     Then a "lease lost" telemetry event is emitted with source "renewal"
-    And the processor writes nothing further
+    And the processor stops
+    And the second command is still pending
 
+  @committed_ledger
   Scenario: A worker that finds the lease row busy hands its claim back
-    The worker's final write could not take the lease row lock in time,
-    so nothing was written. Its claim is reverted to pending under the
-    same lease instead of being left in processing.
-    Given a command claimed under the ledger lease
-    And its worker reports the lease as busy
-    When the processor cleans up after the worker
-    Then the command's queue item status is pending
-    And the command can be claimed again
+    The worker could not take the lease row lock in time, so nothing was
+    written. The command returns to the queue under the same lease.
+    Given I enqueue 1 create transaction commands from "billing"
+    And a processor has claimed the first command
+    And another connection has locked the lease row
+    When the processor tries to complete the command
+    Then the command is not completed while the row is locked
+    When the lease row lock is released
+    Then the command is claimed a second time
+    And the command's queue item status is processed
+    And the command was retried 0 times

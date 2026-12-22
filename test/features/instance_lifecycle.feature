@@ -1,4 +1,3 @@
-@wip
 Feature: Instance lifecycle
   A ledger instance is the isolation boundary for accounts,
   transactions, and commands. Instances are created with a unique
@@ -14,15 +13,15 @@ Feature: Instance lifecycle
   Scenario: Instance addresses are unique
     Given a ledger instance "acme:ledger"
     When I create a ledger instance "acme:ledger"
-    Then the instance creation is rejected
+    Then the instance creation is rejected with "has already been taken"
 
   Scenario: A ledger instance is required to have an address
     When I create a ledger instance without an address
-    Then the instance creation is rejected
+    Then the instance creation is rejected with "can't be blank"
 
   Scenario: An instance address must match the addressing format
     When I create a ledger instance "acme ledger!"
-    Then the instance creation is rejected
+    Then the instance creation is rejected with "is not a valid address"
 
   Scenario: An instance with accounts cannot be deleted
     Accounts are created through commands, so it is the instance's
@@ -94,6 +93,8 @@ Feature: Instance lifecycle
     And the posted debit of "cash:usd" is overwritten in the database with 40000
     When I validate the balances of the ledger instance
     Then validation fails
+    And the EUR validation report shows posted debit 110000 and posted credit 100000
+    And the USD validation report shows posted debit 40000 and posted credit 50000
 
   Scenario: An instance with only queued commands cannot be deleted
     A queued command is part of the instance's history even before it

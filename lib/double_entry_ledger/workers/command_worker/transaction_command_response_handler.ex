@@ -44,6 +44,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHand
   alias Ecto.{Changeset, Multi}
 
   alias DoubleEntryLedger.{Command, Telemetry}
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.CommandQueue.Scheduling
   alias DoubleEntryLedger.Workers.CommandWorker
 
@@ -53,6 +54,8 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHand
   Returns:
   - `{:ok, transaction, event}` on success
   - `{:error, event}` when the event pipeline returns a structured failure
+  - dead-letters the command for a transaction changeset failure or an
+    idempotency violation (its key already exists)
   - schedules a retry and returns `{:error, message}` for other failures
   """
   @spec default_response_handler(
@@ -75,12 +78,35 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandResponseHand
         {:ok, message} = warn("Transaction changeset failed", original_event, changeset)
         mark_as_dead_letter(original_event, message)
 
+      # A key conflict only happens against a committed key, and keys are
+      # never deleted: a retry would be refused again.
+      {:error, :idempotency, %Changeset{data: %IdempotencyKey{}} = changeset, _} ->
+        {:ok, message} = warn("Idempotency violation", original_event, changeset)
+
+        original_event
+        |> mark_as_dead_letter(message)
+        |> report_idempotency_hit()
+
       {:error, step, error, _} ->
         {:ok, message} = error("Step :#{step} failed.", original_event, error)
 
         schedule_retry_with_reason(original_event, message, :failed)
     end
   end
+
+  # Reported once the dead letter has committed, like its dead-letter
+  # event: a write that rolled back leaves the duplicate to be caught again.
+  defp report_idempotency_hit({:error, %Command{} = command} = result) do
+    Telemetry.command_idempotency_hit(
+      command.command_map,
+      command.instance_id,
+      command.trace_context
+    )
+
+    result
+  end
+
+  defp report_idempotency_hit(result), do: result
 
   @doc """
   Handles errors that occur during transaction map conversion.

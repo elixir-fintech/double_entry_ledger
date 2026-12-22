@@ -6,7 +6,8 @@ defmodule DoubleEntryLedger.Stores.TransactionStore do
 
   * **Complex Queries**: Find transactions by instance ID and account relationships
   * **Multi Integration**: Build operations that integrate with Ecto.Multi for atomic operations
-  * **Optimistic Concurrency**: Handle Ecto.StaleEntryError with appropriate error handling
+  * **Concurrency**: Lock accounts in id order before writing them, and handle Ecto.StaleEntryError
+    from the remaining version and status checks
   * **Status Transitions**: Manage transaction state transitions with validation
 
   ## Usage Examples

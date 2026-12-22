@@ -34,7 +34,7 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
     Transaction
   }
 
-  alias DoubleEntryLedger.Command.TransactionData
+  alias DoubleEntryLedger.Command.{IdempotencyKey, TransactionData}
   alias DoubleEntryLedger.CommandQueue.Scheduling
   alias DoubleEntryLedger.Stores.CommandStore
 
@@ -104,6 +104,19 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       )
 
     reload_command_with_qi(command.id)
+  end
+
+  # Idempotency keys stored for the command.
+  defp key_count(%Command{instance_id: instance_id, command_map: command_map}) do
+    key_hash =
+      instance_id
+      |> IdempotencyKey.changeset(command_map)
+      |> Ecto.Changeset.fetch_change!(:key_hash)
+
+    Repo.aggregate(
+      from(k in IdempotencyKey, where: k.instance_id == ^instance_id and k.key_hash == ^key_hash),
+      :count
+    )
   end
 
   # Seed a :pending transaction by running `run_batch/2` on a fresh
@@ -254,7 +267,7 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
 
     # ── 4. mixed: one good, one bad-fold (overdraft) ──────────────
 
-    test "two cmds, one fails fold (overdraft): 1 success persisted, 1 failure marked :failed",
+    test "two cmds, one fails fold (overdraft): 1 success persisted, 1 failure dead-lettered",
          %{instance: inst, accounts: [a1, a2, a3, a4]} do
       good = insert_balanced_command(inst, a1, a2, :posted)
       bad = insert_overdraft_command(inst, a3, a4)
@@ -277,15 +290,44 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # Bad cmd: queue row :failed, retry_count UNCHANGED (legacy
-      # semantics — the bump happens at claim time, not on failure).
+      # Bad cmd: an overdraft is refused again on every retry, so it is
+      # dead-lettered at once, as on the single-command path, with its
+      # retry_count unchanged and no retry scheduled.
       bad_qi = Repo.get!(CommandQueueItem, bad.command_queue_item.id)
-      assert bad_qi.status == :failed
+      assert bad_qi.status == :dead_letter
       assert bad_qi.retry_count == retry_count_before
-      assert bad_qi.next_retry_after != nil
+      assert bad_qi.next_retry_after == nil
 
       # Failure error appended to errors array.
       assert length(bad_qi.errors) == 1
+    end
+
+    test "an unbalanced command is dead-lettered at once, as on the single-command path",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      attrs =
+        DoubleEntryLedger.CommandFixtures.transaction_command_attrs(
+          instance_address: inst.address,
+          source: "src",
+          source_idempk: "idempk-unbalanced-#{System.unique_integer([:positive])}",
+          payload: %TransactionData{
+            status: :posted,
+            entries: [
+              %{account_address: a1.address, amount: 100, currency: "EUR"},
+              %{account_address: a2.address, amount: 90, currency: "EUR"}
+            ]
+          }
+        )
+
+      {:ok, command} = CommandStore.create(attrs)
+      unbalanced = reload_command_with_qi(command.id)
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([unbalanced])
+
+      assert failure.reason == {:unbalanced}
+      qi = Repo.get!(CommandQueueItem, unbalanced.command_queue_item.id)
+      assert qi.status == :dead_letter
+      assert qi.retry_count == 0
+      assert qi.next_retry_after == nil
     end
 
     test "emits a legacy-equivalent start/stop command span per command, tagged with :batch_size",
@@ -392,12 +434,38 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # The tampered cmd's queue row has been marked :failed by the
-      # failure UPDATE writer (the orchestrator pushes
-      # unsupported-action into the same failures pipeline).
+      # Only a routing bug sends the batch an action it cannot write, and a
+      # retry is routed the same way, so the row is dead-lettered at once.
       bogus_qi = Repo.get!(CommandQueueItem, bogus.command_queue_item.id)
-      assert bogus_qi.status == :failed
+      assert bogus_qi.status == :dead_letter
+      assert bogus_qi.next_retry_after == nil
       assert length(bogus_qi.errors) == 1
+    end
+
+    test "a create with no entries is dead-lettered at once, as on the single-command path",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      command = insert_balanced_command(inst, a1, a2, :posted)
+
+      # Enqueue refuses a create with no entries and a stored one cannot be
+      # loaded, so the entries are emptied on the in-memory struct only.
+      empty =
+        Map.put(
+          command,
+          :command_map,
+          Map.put(
+            command.command_map,
+            :payload,
+            Map.put(command.command_map.payload, :entries, [])
+          )
+        )
+
+      assert {:ok, %{successes: [], failures: [failure]}} = BatchProcessor.run_batch([empty])
+
+      assert failure.reason == {:transformer_error, :no_entries_provided}
+      qi = Repo.get!(CommandQueueItem, command.command_queue_item.id)
+      assert qi.status == :dead_letter
+      assert qi.retry_count == 0
+      assert qi.next_retry_after == nil
     end
 
     # ── 8. transformer error: unknown account ─────────────────────
@@ -424,15 +492,15 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       good_qi = Repo.get!(CommandQueueItem, good.command_queue_item.id)
       assert good_qi.status == :processed
 
-      # Bad cmd: queue row marked :failed.
+      # Bad cmd: an unmappable payload is dead-lettered at once.
       bad_qi = Repo.get!(CommandQueueItem, bad.command_queue_item.id)
-      assert bad_qi.status == :failed
+      assert bad_qi.status == :dead_letter
       assert length(bad_qi.errors) == 1
     end
 
     # ── empty entry-extraction edge: all-fail batch persists nothing ─
 
-    test "all commands fail extraction: no transactions persisted, all queue rows :failed",
+    test "all commands fail extraction: no transactions persisted, all queue rows :dead_letter",
          %{instance: inst} do
       bad1 = insert_unknown_account_command(inst)
       bad2 = insert_unknown_account_command(inst)
@@ -449,11 +517,11 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       assert count(Transaction) == tx_before
       assert count(Entry) == entry_before
 
-      # Both queue rows are :failed.
+      # Both queue rows are dead-lettered: an unmappable payload is not retried.
       qi1 = Repo.get!(CommandQueueItem, bad1.command_queue_item.id)
       qi2 = Repo.get!(CommandQueueItem, bad2.command_queue_item.id)
-      assert qi1.status == :failed
-      assert qi2.status == :failed
+      assert qi1.status == :dead_letter
+      assert qi2.status == :dead_letter
     end
 
     # ── B4: update transitions through run_batch ─────────────────────
@@ -635,6 +703,48 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
       assert [_error] = Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).errors
     end
 
+    # Posting or archiving deletes the lookup row, so a later update finds
+    # none. The transaction still exists and is final: the update is
+    # dead-lettered as `:transaction_not_pending`, not as a missing create,
+    # and takes no key (as on the single-command path).
+    test "update of a posted transaction with no lookup row yields :transaction_not_pending",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      {create_cmd, _tx_id} = seed_pending_tx(inst, a1, a2)
+      %{source: source, source_idempk: source_idempk} = create_cmd.command_map
+
+      post_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([post_cmd])
+
+      update_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+
+      assert {:ok, %{successes: [], failures: [failure]}} =
+               BatchProcessor.run_batch([update_cmd])
+
+      assert failure.command_id == update_cmd.id
+      assert failure.reason == :transaction_not_pending
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
+      assert key_count(update_cmd) == 0
+    end
+
+    test "update of an archived transaction with no lookup row yields :transaction_not_pending",
+         %{instance: inst, accounts: [a1, a2, _, _]} do
+      {create_cmd, _tx_id} = seed_pending_tx(inst, a1, a2)
+      %{source: source, source_idempk: source_idempk} = create_cmd.command_map
+
+      archive_cmd = insert_update_command(inst, source, source_idempk, :archived, [])
+      {:ok, %{successes: [_], failures: []}} = BatchProcessor.run_batch([archive_cmd])
+
+      update_cmd = insert_update_command(inst, source, source_idempk, :posted, [])
+
+      assert {:ok, %{successes: [], failures: [failure]}} =
+               BatchProcessor.run_batch([update_cmd])
+
+      assert failure.command_id == update_cmd.id
+      assert failure.reason == :transaction_not_pending
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
+      assert key_count(update_cmd) == 0
+    end
+
     test "update with mismatched entry count yields :entry_count_mismatch",
          %{instance: inst, accounts: [a1, a2, _, a4]} do
       {create_cmd, _tx_id} = seed_pending_tx(inst, a1, a2)
@@ -659,6 +769,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_count_mismatch
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "update referencing a different account yields :entry_account_mismatch",
@@ -682,6 +796,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_account_mismatch
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "update flipping an entry's debit/credit type yields :entry_type_changed",
@@ -707,6 +825,10 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
                BatchProcessor.run_batch([update_cmd])
 
       assert failure.reason == :entry_type_changed
+
+      # Refused again on every retry, so dead-lettered at once, as on the
+      # single-command path.
+      assert Repo.get!(CommandQueueItem, update_cmd.command_queue_item.id).status == :dead_letter
     end
 
     test "same-batch create+update collision fails the update with :create_pending_in_batch",
@@ -896,22 +1018,35 @@ defmodule DoubleEntryLedger.BatchProcessorRunBatchTest do
     end
 
     # Install a `MockRepo.all` stub that, on each call, calls the real
-    # `Repo.all`, then — if the call count is < `bump_until` — bumps
-    # the `lock_version` of every returned account so the next write
-    # path sees a stale row. The Agent persists the counter across
-    # retries and across recursive `run_batch/2` calls.
+    # `Repo.all`, then — for the account preload
+    # (`from a in Account, where: a.id in ^ids`), if its call count is
+    # < `bump_until` — bumps the `lock_version` of every returned account
+    # so the next write path sees a stale row. The Agent persists the
+    # counter across retries and across recursive `run_batch/2` calls.
     #
-    # The orchestrator's only `repo.all` callsite is the account
-    # preload (`from a in Account, where: a.id in ^ids`), so the
-    # stub assumes the result is a list of `Account` structs.
+    # The orchestrator's other `repo.all` callsites (the idempotency key
+    # read, the update lookups) are passed through uncounted.
     defp stub_all_with_bumps(agent, bump_until) do
       stub(DoubleEntryLedger.MockRepo, :all, fn query ->
-        accounts = Repo.all(query)
-        n = Agent.get_and_update(agent, fn c -> {c, c + 1} end)
-        maybe_bump(accounts, n, bump_until)
-        accounts
+        rows = Repo.all(query)
+        count_and_bump(query, rows, agent, bump_until)
+        rows
       end)
     end
+
+    # Count-or-skip dispatch on the queried schema, via pattern match for
+    # the same reason as `maybe_bump/3`.
+    defp count_and_bump(
+           %Ecto.Query{from: %{source: {_table, DoubleEntryLedger.Account}}},
+           accounts,
+           agent,
+           bump_until
+         ) do
+      n = Agent.get_and_update(agent, fn c -> {c, c + 1} end)
+      maybe_bump(accounts, n, bump_until)
+    end
+
+    defp count_and_bump(_query, _rows, _agent, _bump_until), do: :ok
 
     # Bump-or-skip dispatch via guard — keeps test stub-helpers free
     # of `if`/`case`/`cond`.

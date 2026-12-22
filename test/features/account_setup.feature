@@ -1,4 +1,3 @@
-@wip
 Feature: Account setup
   Accounts are the ledger's unit of balance. Each is created with a type,
   a currency, and an address unique within its instance. The account's
@@ -31,25 +30,25 @@ Feature: Account setup
   Scenario: An account address must be unique within its instance
     Given an asset account "cash:eur" in EUR
     When I create an asset account "cash:eur" in EUR
-    Then the account creation is rejected
+    Then the account creation is rejected for "address"
 
   Scenario: An account address must match the addressing format
     Addresses are words of letters, digits, and underscores joined by
     colons. Spaces and other punctuation are rejected.
     When I create an asset account "cash account!" in EUR
-    Then the account creation is rejected
+    Then the account creation is rejected for "address"
 
   Scenario: An unsupported currency is rejected
     When I create an asset account "cash:xyz" in XYZ
-    Then the account creation is rejected
+    Then the account creation is rejected for "currency"
 
   Scenario: An unsupported account type is rejected
     When I create a "miscellaneous" account "stuff:eur" in EUR
-    Then the account creation is rejected
+    Then the account creation is rejected for "type"
 
   Scenario: A missing currency is rejected
     When I create an asset account without a currency
-    Then the account creation is rejected
+    Then the account creation is rejected for "currency"
 
   Scenario: A negative limit can be set on creation
     Given an asset account "cash:eur" in EUR with negative limit 10000
@@ -61,7 +60,7 @@ Feature: Account setup
 
   Scenario: A negative limit itself must not be negative
     When I create an asset account "broken:eur" in EUR with negative limit -1
-    Then the account creation is rejected
+    Then the account creation is rejected for "negative_limit"
 
   Scenario: An explicit normal balance overrides the type's default
     A contra account records decreases on the side its type would

@@ -37,11 +37,13 @@ defmodule DoubleEntryLedger.LoadTesting do
   `LoadTesting.TelemetryCollector`.
   """
 
-  alias DoubleEntryLedger.{Account, Balance, Instance, Repo}
+  import Ecto.Query, only: [from: 2]
+
+  alias DoubleEntryLedger.{Account, Balance, CommandQueueItem, Instance, Repo}
   alias DoubleEntryLedger.Apis.CommandApi
   alias DoubleEntryLedger.Command.TransactionCommandMap
   alias DoubleEntryLedger.CommandQueue.{InstanceProcessor, Lease}
-  alias DoubleEntryLedger.LoadTesting.TelemetryCollector
+  alias DoubleEntryLedger.LoadTesting.{Report, TelemetryCollector}
   alias DoubleEntryLedger.Workers.CommandWorker
   @destination_accounts 10
   @drain_prefill_concurrency 10
@@ -63,6 +65,9 @@ defmodule DoubleEntryLedger.LoadTesting do
       concurrency,
       seconds,
       &run_transaction/2,
+      "load.process",
+      "#{concurrency} workers call the command worker directly for #{seconds} s, " <>
+        "skipping API and queue (synthetic baseline)",
       "load.process — full processing,"
     )
   end
@@ -89,6 +94,9 @@ defmodule DoubleEntryLedger.LoadTesting do
       concurrency,
       seconds,
       &enqueue_command/2,
+      "load.enqueue",
+      "#{concurrency} workers enqueue through `CommandApi` for #{seconds} s; " <>
+        "nothing is processed",
       "load.enqueue — producer only,"
     )
   end
@@ -98,7 +106,7 @@ defmodule DoubleEntryLedger.LoadTesting do
   # callback decides what each iteration of work does; it must accept
   # `(instance, params)` and return any tuple starting with `:ok` for
   # success.
-  defp run_with_driver(concurrency, seconds, worker_fn, banner) do
+  defp run_with_driver(concurrency, seconds, worker_fn, task, description, banner) do
     debit_sum = trunc(100_000 * seconds)
     {:ok, instance} = %Instance{address: "instance:#{System.unique_integer()}"} |> Repo.insert()
     sources = create_debit_sources(concurrency, instance, debit_sum)
@@ -135,7 +143,7 @@ defmodule DoubleEntryLedger.LoadTesting do
     # times until end_time. Each worker is a long-lived process that pulls its
     # next params from `transaction_lists` based on its worker_id and iteration,
     # so there is no central queue and no per-round barrier.
-    successful =
+    {successful, failed} =
       run_sliding_window(concurrency, end_time, instance, transaction_lists, worker_fn)
 
     # :eprof.stop_profiling()
@@ -146,11 +154,22 @@ defmodule DoubleEntryLedger.LoadTesting do
         "#{bold(:erlang.float_to_binary(successful / seconds, decimals: 1))} ops/s"
     )
 
+    summary = TelemetryCollector.summary()
     TelemetryCollector.print_summary()
     TelemetryCollector.stop()
 
-    validate_instance_balance(instance)
-    IO.puts("#{bold("After:")} #{validate_instance_balance(instance)}")
+    IO.puts("#{bold("After:")} #{balance_line(instance)}")
+
+    Report.finish(%{
+      task: task,
+      description: description,
+      batching: "n/a",
+      commands: successful,
+      seconds: seconds * 1.0,
+      summary: summary,
+      failures:
+        failed_calls(failed) ++ Report.nothing_ran(successful) ++ balance_failures(instance)
+    })
   end
 
   @doc """
@@ -239,10 +258,23 @@ defmodule DoubleEntryLedger.LoadTesting do
         "#{bold(:erlang.float_to_binary(drain_tps, decimals: 1))} tps"
     )
 
+    summary = TelemetryCollector.summary()
     TelemetryCollector.print_summary()
     TelemetryCollector.stop()
 
-    IO.puts("#{bold("After:")} #{validate_instance_balance(instance)}")
+    IO.puts("#{bold("After:")} #{balance_line(instance)}")
+
+    Report.finish(%{
+      task: "load.drain",
+      description:
+        "#{prefill_count} creates enqueued through `CommandApi`, " <>
+          "then drained by one leased processor",
+      batching: Report.batching(),
+      commands: prefill_count,
+      seconds: drain_elapsed,
+      summary: summary,
+      failures: drain_failures([instance], prefill_count)
+    })
   end
 
   @doc """
@@ -363,10 +395,23 @@ defmodule DoubleEntryLedger.LoadTesting do
         "#{bold(:erlang.float_to_binary(drain_tps, decimals: 1))} tps"
     )
 
+    summary = TelemetryCollector.summary()
     TelemetryCollector.print_summary()
     TelemetryCollector.stop()
 
-    IO.puts("#{bold("After:")} #{validate_instance_balance(instance)}")
+    IO.puts("#{bold("After:")} #{balance_line(instance)}")
+
+    Report.finish(%{
+      task: "load.mixed_drain",
+      description:
+        "#{create_count} pending creates drained untimed, " <>
+          "then #{update_count} updates of them drained and timed",
+      batching: Report.batching(),
+      commands: update_count,
+      seconds: drain_elapsed,
+      summary: summary,
+      failures: drain_failures([instance], create_count + update_count)
+    })
   end
 
   defp drain_phase(instance) do
@@ -584,14 +629,25 @@ defmodule DoubleEntryLedger.LoadTesting do
         "(1.0 = perfect linear scaling vs prior K=1 measurement)"
     )
 
+    summary = TelemetryCollector.summary()
     TelemetryCollector.print_summary()
     TelemetryCollector.stop()
 
     Enum.each(instances, fn %{instance: instance} ->
-      IO.puts("#{bold("After [#{instance.address}]:")} #{validate_instance_balance(instance)}")
+      IO.puts("#{bold("After [#{instance.address}]:")} #{balance_line(instance)}")
     end)
 
-    :ok
+    Report.finish(%{
+      task: "load.multi_drain",
+      description:
+        "#{n_instances} ledgers × #{prefill_per_instance} creates, " <>
+          "one leased processor per ledger, drained in parallel",
+      batching: Report.batching(),
+      commands: total_commands,
+      seconds: aggregate_wall,
+      summary: summary,
+      failures: drain_failures(Enum.map(instances, & &1.instance), total_commands)
+    })
   end
 
   # Drives one InstanceProcessor end-to-end. Captures its own
@@ -669,10 +725,10 @@ defmodule DoubleEntryLedger.LoadTesting do
           worker_fn: worker_fn
         }
 
-        spawn_link(fn -> worker_loop(worker, 0, 0) end)
+        spawn_link(fn -> worker_loop(worker, 0, {0, 0}) end)
       end)
 
-    collect_results(MapSet.new(workers), 0)
+    collect_results(MapSet.new(workers), {0, 0})
   end
 
   # Each worker is bound to a fixed source account (its worker_id). Across
@@ -681,33 +737,36 @@ defmodule DoubleEntryLedger.LoadTesting do
   # have placed it in. `worker.worker_fn` is the per-iteration unit of work;
   # the fixed per-worker settings travel in the `worker` map, only `iter` and
   # `success_count` change between iterations.
-  defp worker_loop(worker, iter, success_count) do
+  defp worker_loop(worker, iter, {succeeded, failed}) do
     if System.monotonic_time(:millisecond) >= worker.end_time do
-      send(worker.parent, {:worker_done, self(), success_count})
+      send(worker.parent, {:worker_done, self(), {succeeded, failed}})
     else
       params =
         worker.transaction_lists
         |> Enum.at(rem(iter, worker.num_rounds))
         |> Enum.at(worker.worker_id)
 
-      delta =
+      counts =
         case worker.worker_fn.(worker.instance, params) do
-          {:ok, _, _} -> 1
-          {:ok, _} -> 1
-          _ -> 0
+          {:ok, _, _} -> {succeeded + 1, failed}
+          {:ok, _} -> {succeeded + 1, failed}
+          _ -> {succeeded, failed + 1}
         end
 
-      worker_loop(worker, iter + 1, success_count + delta)
+      worker_loop(worker, iter + 1, counts)
     end
   end
 
-  defp collect_results(pending, total) do
+  defp collect_results(pending, {succeeded, failed} = total) do
     if MapSet.size(pending) == 0 do
       total
     else
       receive do
-        {:worker_done, pid, count} ->
-          collect_results(MapSet.delete(pending, pid), total + count)
+        {:worker_done, pid, {worker_succeeded, worker_failed}} ->
+          collect_results(
+            MapSet.delete(pending, pid),
+            {succeeded + worker_succeeded, failed + worker_failed}
+          )
       end
     end
   end
@@ -857,9 +916,59 @@ defmodule DoubleEntryLedger.LoadTesting do
     # Validate the instance balance
     case Instance.validate_account_balances(instance) do
       {:ok, value} -> "Account balances are equal #{inspect(value)}"
-      {:error, error} -> raise("Account balances are not equal: #{error}")
+      {:error, error} -> raise("Account balances are not equal: #{inspect(error)}")
     end
   end
+
+  # The end-of-run balance, as `validate_instance_balance/1` reports it but
+  # without raising: an unbalanced ledger is a failed check (`balance_failures/1`)
+  # that `Report.finish/2` reports before the task fails.
+  defp balance_line(instance) do
+    case Instance.validate_account_balances(instance) do
+      {:ok, value} -> "Account balances are equal #{inspect(value)}"
+      {:error, error} -> "Account balances are not equal: #{inspect(error)}"
+    end
+  end
+
+  defp balance_failures(instance) do
+    case Instance.validate_account_balances(instance) do
+      {:ok, _value} -> []
+      {:error, _report} -> ["books unbalanced on #{instance.address}"]
+    end
+  end
+
+  defp failed_calls(0), do: []
+  defp failed_calls(failed), do: ["#{failed} calls failed"]
+
+  # A drain is right when every command its ledgers were sent ended
+  # `:processed`: a row in any other status, or a row count that differs from
+  # the commands enqueued (a pre-fill call that failed), is a failed check.
+  defp drain_failures(instances, expected) do
+    counts = queue_counts(Enum.map(instances, & &1.id))
+
+    queue_failures(counts, expected) ++
+      Report.nothing_ran(Map.get(counts, :processed, 0)) ++
+      Enum.flat_map(instances, &balance_failures/1)
+  end
+
+  defp queue_counts(instance_ids) do
+    from(q in CommandQueueItem,
+      where: q.instance_id in ^instance_ids,
+      group_by: q.status,
+      select: {q.status, count(q.id)}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp queue_failures(counts, expected) do
+    total = counts |> Map.values() |> Enum.sum()
+    unfinished = for {status, n} <- Enum.sort(counts), status != :processed, do: "#{n} #{status}"
+    unfinished ++ row_count_failures(total, expected)
+  end
+
+  defp row_count_failures(expected, expected), do: []
+  defp row_count_failures(total, expected), do: ["#{total} queue rows, expected #{expected}"]
 
   # Helper function to print bold text in the console
   defp bold(text) do

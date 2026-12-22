@@ -84,15 +84,15 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   }
 
   alias DoubleEntryLedger.Command.ErrorMap
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.Command.TransactionCommandMap
-  alias DoubleEntryLedger.CommandQueue.Scheduling
 
   @schema_prefix DoubleEntryLedger.Config.schema_prefix()
 
   # `next_retry_after` is only set for a dependency wait that carries the
-  # create command's database-written retry time; every other retry supplies
-  # `retry_delay_seconds` and lets the queue trigger compute the deadline on
-  # the database clock. Dead letters set both to nil.
+  # create command's database-written retry time; any other dependency wait
+  # supplies `retry_delay_seconds` and lets the queue trigger compute the
+  # deadline on the database clock. Dead letters set both to nil.
   @type planned_failure :: %{
           required(:command) => Command.t(),
           required(:status) => CommandQueueItem.state(),
@@ -144,20 +144,63 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   end
 
   @doc """
+  Inserts create and update idempotency keys in one round-trip.
+
+  Takes `{instance_id, key_hash}` pairs, hashed as by
+  `DoubleEntryLedger.Command.IdempotencyKey.changeset/2`. The insert skips a
+  key that already exists (`ON CONFLICT DO NOTHING`), so a conflict cannot
+  fail the statement; instead, when fewer keys are inserted than given, it
+  raises `Ecto.StaleEntryError` like the account and transaction guards of
+  `write_successes/3`. `BatchProcessor.run_batch/2` then retries, re-reads
+  the existing keys, and refuses the create or update whose key was taken
+  concurrently.
+
+  Returns `:ok` immediately (no SQL) when `keys == []`.
+  """
+  @spec write_idempotency_keys([{Ecto.UUID.t(), binary()}], Ecto.Repo.t()) :: :ok
+  def write_idempotency_keys([], _repo), do: :ok
+
+  def write_idempotency_keys(keys, repo) when is_list(keys) do
+    {values_sql, state} =
+      accumulate_value_rows(keys, %{params: [], idx: 0}, fn {instance_id, key_hash}, st ->
+        {placeholders, st} = push_params(st, [uuid(instance_id), key_hash])
+        {"(#{p(placeholders, 0)}::uuid, #{p(placeholders, 1)}::bytea)", st}
+      end)
+
+    sql = """
+    WITH inserted_keys AS (
+      INSERT INTO #{table("idempotency_keys")} (instance_id, key_hash)
+      VALUES #{values_sql}
+      ON CONFLICT (instance_id, key_hash) DO NOTHING
+      RETURNING key_hash
+    )
+    SELECT count(*) FROM inserted_keys
+    """
+
+    %Postgrex.Result{rows: [[inserted]]} = repo.query!(sql, Enum.reverse(state.params))
+
+    if inserted != length(keys) do
+      raise Ecto.StaleEntryError,
+        action: :insert,
+        changeset: Ecto.Changeset.change(%IdempotencyKey{})
+    end
+
+    :ok
+  end
+
+  @doc """
   Executes the failure half of a batched write in one round-trip.
 
   Dependency waits return to `:pending` with a retry deadline without consuming
-  retry budget. Missing or dead-lettered create dependencies immediately
-  dead-letter the update. Other failures ask
-  `CommandQueue.Scheduling.build_schedule_retry_with_reason/3` whether the
-  command should be retried or dead-lettered based on `retry_count`:
+  retry budget. Every other failure is a verdict on the command that a retry
+  would repeat, so it is dead-lettered at once, as on the single-command
+  path. Transient failures never reach this writer: stale writes, database
+  errors and crashes are retried by the paths that catch them.
 
     * Dependency-wait branch → queue row marked `:pending` without changing
       `retry_count`. When the create command already has a database-written
       `next_retry_after` the update inherits it; otherwise
       `retry_delay_seconds = 1`.
-    * Retry branch → queue row marked `:failed`, `retry_delay_seconds` set to
-      the exponential-backoff delay.
     * Dead-letter branch → queue row marked `:dead_letter`,
       `next_retry_after` and `retry_delay_seconds` cleared (`NULL`).
 
@@ -169,9 +212,8 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
 
   In every case the new error payload is prepended to the `errors` JSONB
   array. `retry_count` is not touched here; it is bumped at claim time by
-  `Scheduling.claim_batch_for_processing/3`. On the `:failed` branch we clear
-  `processor_id` (mirroring `schedule_retry_changeset/4`); on the
-  `:dead_letter` branch we preserve it (mirroring `dead_letter_changeset/2`).
+  `Scheduling.claim_batch_for_processing/3`. Both branches keep
+  `processor_id`, as `dead_letter_changeset/2` does.
 
   ## Parameters
 
@@ -441,12 +483,16 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
             {cast, st}
           end)
 
-        # The placeholder-reservation pattern: command persistence
-        # inserts a `pending_transaction_lookup` row with
-        # `transaction_id = NULL` at command-map time (the unique index
-        # on `(instance_id, source, source_idempk)` doubles as the
-        # idempotency guard). The writer then upserts to fill in
-        # `transaction_id` / `journal_event_id` once the tx commits.
+        # The placeholder-reservation pattern: enqueueing a `:pending`
+        # create (`CommandStore.create/1`) inserts a
+        # `pending_transaction_lookup` row with `transaction_id = NULL`;
+        # its key on `(instance_id, source, source_idempk)` refuses a
+        # second pending create only while that row exists. It is not the
+        # create's idempotency guard — the row is deleted once the
+        # transaction is posted or archived, and posted creates have
+        # none — the create's idempotency key is (see `BatchProcessor`).
+        # The writer then upserts to fill in `transaction_id` /
+        # `journal_event_id` once the tx commits.
         # `DO UPDATE` is therefore the load-bearing arm, not a silent
         # overwrite — by the time a CONFLICT fires, the existing row
         # is the matching placeholder and EXCLUDED.* carries the
@@ -666,7 +712,7 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
   # ── failure UPDATE builder ───────────────────────────────────────
 
   # Builds a single batched UPDATE statement that, for each failed
-  # command, marks the queue row `:pending`, `:failed`, or `:dead_letter`
+  # command, marks the queue row `:pending` or `:dead_letter`
   # (per `compute_failure_outcome/1`). The new error payload is prepended,
   # matching `CommandQueueItem.build_errors/2`'s latest-error-first contract.
   defp plan_failures(failures, now) do
@@ -674,22 +720,13 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
       command = failure.command
       {status, next_retry_after, retry_delay_seconds} = compute_failure_outcome(failure)
 
-      # Mirror the legacy changesets: retries release their claim, while
-      # terminal dead-letter transitions retain the processor identifier.
-      processor_id_after =
-        case status do
-          :pending -> command.command_queue_item.processor_id
-          :failed -> nil
-          :dead_letter -> command.command_queue_item.processor_id
-        end
-
       %{
         command: command,
         status: status,
         next_retry_after: next_retry_after,
         retry_delay_seconds: retry_delay_seconds,
         error: error_payload(failure.reason, now),
-        processor_id_after: processor_id_after
+        processor_id_after: command.command_queue_item.processor_id
       }
     end)
   end
@@ -747,33 +784,27 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
     {sql, Enum.reverse(state.params)}
   end
 
-  # Dependency waits and ordinary failures use Scheduling as the source of
-  # truth for retry limits. Same-batch ordering waits remain pending because
-  # their prerequisite is committed by this batch. Terminal dependency
-  # failures are dead-lettered immediately. Other failures use the legacy
-  # `Scheduling.build_schedule_retry_with_reason/3` as the source of truth.
-  #
-  # The legacy helper produces:
-  #   * `schedule_retry_changeset` (status = `:failed`, retry_delay_seconds
-  #     set) when `retry_count < max_retries`
-  #   * `dead_letter_changeset` (status = `:dead_letter`, next_retry_after
-  #     nil) when `retry_count >= max_retries`
-  #
-  # Both branches `put_assoc(:command_queue_item, ...)`, so we always
-  # reach the inner changeset and dispatch on its `:status` change.
+  # Same-batch ordering waits and a create still in flight remain pending:
+  # their prerequisite commits later. Every other reason is a verdict a retry
+  # would repeat and is dead-lettered at once. There is no catch-all: a new
+  # `failure_reason/0` variant raises FunctionClauseError here until it is
+  # given an explicit outcome.
   #
   # Returns `{status, next_retry_after, retry_delay_seconds}`; exactly one of
-  # the two timing values is non-nil for a retry, both are nil for a dead
-  # letter.
+  # the two timing values is non-nil for a dependency wait, both are nil for
+  # a dead letter.
   @spec compute_failure_outcome(BatchProcessor.failure_record()) ::
           {:pending, DateTime.t(), nil}
           | {:pending, nil, 1}
-          | {:failed, nil, pos_integer()}
           | {:dead_letter, nil, nil}
   defp compute_failure_outcome(%{reason: reason} = failure)
        when reason == :create_command_not_processed or
               (is_tuple(reason) and
-                 elem(reason, 0) in [:create_pending_in_batch, :duplicate_update_in_batch]) do
+                 elem(reason, 0) in [
+                   :create_pending_in_batch,
+                   :duplicate_update_in_batch,
+                   :duplicate_in_batch
+                 ]) do
     dependency_wait_outcome(Map.get(failure, :next_retry_after))
   end
 
@@ -781,10 +812,38 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
        when reason in [:create_command_not_found, :create_command_in_dead_letter],
        do: {:dead_letter, nil, nil}
 
-  defp compute_failure_outcome(%{command: command, reason: reason}) do
-    cs = Scheduling.build_schedule_retry_with_reason(command, reason_to_message(reason), :failed)
-    retry_outcome(cs, command, reason)
-  end
+  # A posted or archived transaction never returns to `:pending`: a retry
+  # would be rejected again. Dead-letter it at once, as the single-command
+  # path does for an update the transaction rejects.
+  defp compute_failure_outcome(%{reason: :transaction_not_pending}),
+    do: {:dead_letter, nil, nil}
+
+  # A key conflict only happens against a committed key, and keys are never
+  # deleted: a retry would be refused again. Dead-letter it at once, as on
+  # the single-command path.
+  defp compute_failure_outcome(%{reason: :idempotency_violation}),
+    do: {:dead_letter, nil, nil}
+
+  # A payload the transformer cannot map never becomes mappable on retry: it
+  # is dead-lettered at once, as on the single-command path. A create with no
+  # entries fails the transaction changeset there and is dead-lettered too.
+  defp compute_failure_outcome(%{reason: {:transformer_error, _reason}}),
+    do: {:dead_letter, nil, nil}
+
+  # Only a routing bug sends the batch an action it cannot write, and a
+  # retry is routed the same way.
+  defp compute_failure_outcome(%{reason: {:unsupported_action, _action}}),
+    do: {:dead_letter, nil, nil}
+
+  # A command the fold refuses (unbalanced entries, a balance limit, an
+  # unknown account) or an update whose entries do not fit its transaction
+  # is refused again on every retry: the single-command path rejects it as a
+  # changeset error and dead-letters it at once, and so does the batch.
+  defp compute_failure_outcome(%{reason: reason})
+       when reason in [:entry_count_mismatch, :entry_account_mismatch, :entry_type_changed] or
+              (is_tuple(reason) and
+                 elem(reason, 0) in [:unbalanced, :account_not_found, :balance_change_error]),
+       do: {:dead_letter, nil, nil}
 
   # A dependency wait inherits the create command's database-written retry
   # time when it has one; otherwise it is retried one database second later.
@@ -794,33 +853,6 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
     do: {:pending, create_next_retry_after, nil}
 
   defp dependency_wait_outcome(nil), do: {:pending, nil, 1}
-
-  defp retry_outcome(cs, command, reason) do
-    qi_cs = Ecto.Changeset.get_change(cs, :command_queue_item)
-
-    case Ecto.Changeset.get_change(qi_cs, :status) do
-      :dead_letter ->
-        {:dead_letter, nil, nil}
-
-      :failed ->
-        delay = Ecto.Changeset.get_change(qi_cs, :retry_delay_seconds)
-
-        if is_integer(delay) and delay > 0 do
-          {:failed, nil, delay}
-        else
-          # If the legacy helper produced a `:failed` retry without a
-          # positive `retry_delay_seconds`, surface it loudly with full
-          # context rather than crash with an opaque MatchError.
-          raise """
-          compute_failure_outcome: legacy scheduler returned :failed without a positive retry_delay_seconds
-            command_id=#{command.id}
-            instance_id=#{command.instance_id}
-            reason=#{inspect(reason)}
-            retry_delay_seconds=#{inspect(delay)}
-          """
-        end
-    end
-  end
 
   # Build a JSONB-encodable error map mirroring the shape of
   # `Command.ErrorMap.build_error/1` (`%{message, inserted_at}`).
@@ -852,6 +884,10 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
     do:
       "batch: another update (#{first_command_id}) on the same target transaction is in the same batch — retry after it commits"
 
+  defp reason_to_message({:duplicate_in_batch, first_command_id}),
+    do:
+      "batch: an earlier command (#{first_command_id}) with this idempotency key is in the same batch — retry after it commits"
+
   defp reason_to_message(:create_command_not_found),
     do: "update: original create command not found"
 
@@ -860,6 +896,9 @@ defmodule DoubleEntryLedger.Stores.BatchTransactionStoreHelper do
 
   defp reason_to_message(:create_command_not_processed),
     do: "update: original create command has not been processed yet"
+
+  defp reason_to_message(:idempotency_violation),
+    do: "idempotency violation: a command with this idempotency key was already handled"
 
   defp reason_to_message(:transaction_not_pending),
     do: "update: target transaction is not in :pending status"

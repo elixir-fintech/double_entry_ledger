@@ -2,7 +2,7 @@
 
 **[![Elixir CI](https://github.com/elixir-fintech/double_entry_ledger/actions/workflows/elixir.yml/badge.svg)](https://github.com/elixir-fintech/double_entry_ledger/actions/workflows/elixir.yml)**
 
-DoubleEntryLedger is an event sourced, multi-tenant double entry accounting engine for Elixir and PostgreSQL. It provides typed accounts, signed amount APIs, pending/posting flows, an optimistic-concurrency command queue, and a fully auditable journal so you can embed reliable ledgering without rebuilding the fundamentals.
+DoubleEntryLedger is an event sourced, multi-tenant double entry accounting engine for Elixir and PostgreSQL. It provides typed accounts, signed amount APIs, pending/posting flows, a command queue with per-ledger ownership leases, and a fully auditable journal so you can embed reliable ledgering without rebuilding the fundamentals.
 
 ## Highlights
 
@@ -26,7 +26,7 @@ External requests enter through `DoubleEntryLedger.Apis.CommandApi` (`lib/double
 
 ### Queues, Workers & OCC
 
-The command queue (`lib/double_entry_ledger/command_queue`) polls for pending commands via `InstanceMonitor`, acquires a `CommandQueue.Lease` for each ledger it is going to work, starts one `InstanceProcessor` per leased ledger, and uses `CommandQueue.Scheduling` to claim, retry, or dead-letter work under that lease. The transaction-related workers under `lib/double_entry_ledger/workers/command_worker` implement `DoubleEntryLedger.Occ.Processor`, translating event maps into `Ecto.Multi` workflows that retry on `Ecto.StaleEntryError`. Journal-event relationships are written synchronously with the journal event; there is no internal linking job in 0.6.0.
+The command queue (`lib/double_entry_ledger/command_queue`) polls for pending commands via `InstanceMonitor`, acquires a `CommandQueue.Lease` for each ledger it is going to work, starts one `InstanceProcessor` per leased ledger, and uses `CommandQueue.Scheduling` to claim, retry, or dead-letter work under that lease. The transaction-related workers under `lib/double_entry_ledger/workers/command_worker` implement `DoubleEntryLedger.Occ.Processor`, translating event maps into `Ecto.Multi` workflows that retry on `Ecto.StaleEntryError`. Every writer, synchronous, queued or batched, takes the row locks of the accounts it changes in id order before it writes them, so concurrent writers on shared accounts wait for each other rather than deadlock. Writers that read the accounts after that lock always see current balances; the optimistic checks still decide in two cases: a batch, which reads the accounts and folds its commands before its write transaction, retries when an account's `lock_version` moved, and an update retries when the transaction was posted or archived after it was read. Journal-event relationships are written synchronously with the journal event; there is no internal linking job in 0.6.0.
 
 ### Balances & Audit Trails
 
@@ -106,7 +106,7 @@ defaults; opt in per key.
 | `repo` | unset (falls back to `DoubleEntryLedger.Repo`) | runtime | Consumer's Ecto repo, so the library shares one connection pool (and one sandbox in tests). |
 | `idempotency_secret` | none (required) | runtime | Signs incoming idempotency keys. Set a strong value. |
 | `start_command_queue` | `true` | compile time | Supervise the command queue on this node. Set `false` to disable background processing (useful in tests or when embedding the ledger without the queue). |
-| `insert_path` | `:legacy` | runtime | How a single create-transaction command writes its rows. `:legacy` cascades transaction plus entries through one Ecto changeset. `:insert_all` inserts the transaction row first, then bulk-writes entries with `Repo.insert_all/3` and updates balances with explicit `lock_version`-checked UPDATEs. Same validations (balanced per currency, at least two entries, accounts on the same ledger) and same OCC semantics — purely a write strategy. Only `:posted` and `:pending` creates use the fast path; `pending_to_*` updates always use `:legacy`, and any other value falls back to `:legacy`. |
+| `insert_path` | `:legacy` | runtime | How a single create-transaction command writes its rows. `:legacy` cascades transaction plus entries through one Ecto changeset. `:insert_all` inserts the transaction row first, then bulk-writes entries with `Repo.insert_all/3` and updates balances with explicit `lock_version`-checked UPDATEs. Same validations (balanced per currency, at least two entries, accounts on the same ledger) and same concurrency handling (accounts locked in id order, `lock_version` checks) — purely a write strategy. Only `:posted` and `:pending` creates use the fast path; `pending_to_*` updates always use `:legacy`, and any other value falls back to `:legacy`. |
 | `serialize_enqueue` | `false` | runtime | When `true`, `CommandStore.create/1` takes a transaction-scoped PostgreSQL advisory lock keyed on the ledger before allocating the queue position, so positions for one ledger are allocated in commit order (without it, positions come from a sequence and concurrent enqueues can commit in the opposite order). Cost: concurrent enqueues for the same ledger become serial, and the lock is held until your outer transaction ends if you wrap `create/1`. Node-local — every enqueuing node must set the same value. |
 | `max_batch_retries` | `3` | runtime | Stale-write retries per batch before it splits in half and recurses down to single-command processing. |
 | `max_retries` | `5` | compile time | OCC attempts per command before it times out. Baked into each worker (`Occ.Processor.__using__/1`); changing it needs a recompile. Distinct from the `:command_queue` `max_retries` below. |
@@ -164,7 +164,8 @@ the expiry last, so a processor that has lost the ledger cannot overwrite its
 successor's work. The lease covers queued commands only: synchronous
 processing through `CommandApi.process_from_params/2` takes no lease, runs on
 whichever node calls it, and is serialised against the ledger's queue owner
-only by account-level optimistic concurrency control. If a node dies, its leases expire after `lease_ttl` and another node takes
+only by the accounts' row locks, with the version and status checks behind
+them. If a node dies, its leases expire after `lease_ttl` and another node takes
 them over on its next poll, rescheduling any command the dead node left
 `:processing`. Typical detection time is `lease_ttl + poll_interval` (25 s with
 the defaults); completing the takeover also depends on pool checkout and how
@@ -392,7 +393,7 @@ still balances, or `PendingTransactionLookup` to inspect open holds.
 
 - `DoubleEntryLedger.CommandQueue.InstanceMonitor` polls for ledgers that have processable commands and no live lease, acquires the lease for each one in its own task, and starts an `InstanceProcessor` with the resulting grant. Which ledgers this node attempts is decided by a `CommandQueue.Coordinator`; only the PostgreSQL lease grants ownership.
 - `InstanceProcessor` claims work through an atomic scheduling claim — `CommandQueue.Scheduling.claim_command_for_processing/3` for a single command, `claim_batch_for_processing/3` in batch mode — runs the appropriate worker, and marks the `CommandQueueItem` as `:processed`. Each worker task is monitored via `Process.monitor/1`; if the task crashes, the processor schedules a retry automatically.
-- OCC is handled inside the workers (see `lib/double_entry_ledger/occ`). Retries use exponential backoff until `max_retries` is reached, after which commands are marked as `:dead_letter`.
+- OCC is handled inside the workers (see `lib/double_entry_ledger/occ`). A stale write is retried in-process with exponential backoff (`retry_interval`, up to the top-level `max_retries` attempts). When those run out, the command is set to `:occ_timeout` and goes back to the queue, which retries it as it does a `:failed` command, with its own backoff (`base_retry_delay`, capped at `max_retry_delay`), and dead-letters it once the `:command_queue` `max_retries` is used up. With `on_error: :fail`, `CommandApi.process_from_params/2` saves nothing and returns the error instead.
 - Errors and retry metadata live on the `command_queue_item`, so you can inspect processing attempts via `CommandStore` or SQL views.
 - Journal-event relationships are persisted synchronously through direct foreign keys; the command path no longer enqueues an internal linking job.
 - Commands left in `:processing` by a node that died are rescheduled by the next lease acquisition on that ledger and sent back through the normal retry or dead-letter path; each one emits `[:double_entry_ledger, :command, :recovered]` with `reason: :takeover`. Discovery includes ledgers whose only rows are `:processing` under an expired lease, so that happens without new work arriving. A successful enqueue also wakes the monitor when the queue is supervised locally, so an idle queue starts draining immediately instead of waiting a full `poll_interval`; otherwise the command waits for the next poll on a node that runs the queue.
@@ -433,9 +434,11 @@ What is still open across several nodes:
 - **Synchronous processing takes no lease.** `CommandApi.process_from_params/2`
   processes the command on the calling node, under no lease, whichever node
   currently owns the ledger's queue. Its writes are serialised against the
-  queue owner's only by account-level optimistic concurrency control
-  (`Account.lock_version`), the same mechanism that serialises two
-  synchronous callers.
+  queue owner's only at the database: by the row locks of the accounts they
+  share, taken in id order, and by the checks behind them (`Account.lock_version`,
+  and a pending-status condition on transaction updates). The same mechanism
+  serialises two synchronous callers. Nothing orders them: two writes to the
+  same accounts apply in whichever order they take the locks.
 - **Runtime configuration is per node.** `batch_enabled`, `batch_size`,
   `pending_fetch_limit`, `poll_interval`, `lease_ttl`, `lease_lock_timeout_ms`,
   `max_leases_per_node`, `max_concurrent_acquisitions`, `processor_name` and

@@ -1,4 +1,3 @@
-@wip
 Feature: Pending transaction lifecycle
   Pending transactions model holds and authorizations. They move
   pending balances on creation, can be edited while pending, and must
@@ -115,7 +114,7 @@ Feature: Pending transaction lifecycle
   Scenario: An update whose create command dead-lettered is dead-lettered too
     Given a create command that dead-letters
     And an update command for it
-    When the command queue processes the ledger's commands
+    When the command queue processes the ledger's commands exhaustively
     Then the update command is dead-lettered
 
   Scenario: An update whose create command does not exist is dead-lettered

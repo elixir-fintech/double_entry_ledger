@@ -571,6 +571,53 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
       updated = CommandStore.get_by_id(command.id)
       assert updated.command_queue_item.status == :dead_letter
     end
+
+    # A crash is a failure like any other: the retry it schedules must be
+    # reported the way `Scheduling.schedule_retry_with_reason/4` reports one.
+    test "emits retry telemetry when a worker crash schedules a retry", %{
+      instance: instance,
+      command: command
+    } do
+      command_id = command.id
+      retried = attach_telemetry([:double_entry_ledger, :command, :retry])
+
+      DoubleEntryLedger.MockCommandWorker
+      |> stub(:process_command_with_id, fn id, grant ->
+        {:ok, _claimed} = Scheduling.claim_command_for_processing(id, grant)
+        raise "crash to retry"
+      end)
+
+      {_pid, ref} = start_processor(instance.id)
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+
+      assert_receive {:telemetry_event, ^retried, _, _,
+                      %{command_id: ^command_id, status: :failed}}
+    end
+
+    test "emits dead-letter telemetry when a worker crash exhausts the retries", %{
+      instance: instance,
+      command: command
+    } do
+      command_id = command.id
+      max_retries = Application.get_env(:double_entry_ledger, :command_queue)[:max_retries] || 5
+      dead_lettered = attach_telemetry([:double_entry_ledger, :command, :dead_letter])
+
+      command.command_queue_item
+      |> Ecto.Changeset.change(%{retry_count: max_retries})
+      |> Repo.update!()
+
+      DoubleEntryLedger.MockCommandWorker
+      |> stub(:process_command_with_id, fn id, grant ->
+        {:ok, _claimed} = Scheduling.claim_command_for_processing(id, grant)
+        raise "crash to dead-letter"
+      end)
+
+      {_pid, ref} = start_processor(instance.id)
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert_receive {:telemetry_event, ^dead_lettered, _, _, %{command_id: ^command_id}}
+    end
   end
 
   describe "batch mode (BATCH=on)" do
@@ -803,14 +850,14 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
       assert Repo.get_by!(CommandQueueItem, command_id: remaining_id).status == :processed
     end
 
-    # ── Finding 1: batch path must claim so the failure lifecycle
-    #    (retry_count progression, backoff, dead-letter) matches legacy.
-    #    Driven through the REAL BatchProcessor so the actual claim +
-    #    write_failures run. `run_batch` itself must NOT bump retry_count
-    #    (that stays asserted in batch_processor_run_batch_test); the bump
-    #    must come from the InstanceProcessor claiming the batch.
+    # ── Finding 1: the batch path claims what it processes, so a failure
+    #    is written from a claimed row. Driven through the REAL
+    #    BatchProcessor so the actual claim + write_failures run. A fold
+    #    failure is refused again on every retry, so it is dead-lettered at
+    #    once, as on the single-command path; the retry mechanics of the
+    #    failure writer are covered in batch_transaction_store_helper_test.
 
-    test "batch validation failure claims the command so retry_count progresses",
+    test "a batch fold failure is dead-lettered at once, with retries left, from a claimed row",
          %{instance: instance, command: fixture, accounts: accounts} do
       # Exclude the auto-created fixture command so the batch is exactly
       # the one failing command under test.
@@ -820,9 +867,8 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
 
       bad = insert_overdraft_command(instance, accounts)
 
-      # Simulate a command that already had one prior attempt and is
-      # eligible to retry now: :occ_timeout (a non-pending, re-claimable
-      # state), retry_count 1, next_retry_after in the past.
+      # One prior attempt, eligible to retry now: :occ_timeout (a
+      # non-pending, re-claimable state), retry_count 1, deadline passed.
       bad.command_queue_item
       |> Ecto.Changeset.change(%{
         status: :occ_timeout,
@@ -837,86 +883,20 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
 
       updated = CommandStore.get_by_id(bad.id)
 
-      # Claiming a non-pending command bumps retry_count 1 → 2 (via
-      # retry_count_by_status); the failure writer leaves it there, so the
-      # row ends :failed with retry_count 2. Today the batch path never
-      # claims, so retry_count stays 1 and this assertion fails.
+      # Claiming a non-pending command bumps retry_count 1 → 2; the failure
+      # writer dead-letters it well below the ceiling and schedules nothing.
       assert updated.command_queue_item.retry_count == 2
-      assert updated.command_queue_item.status == :failed
-    end
-
-    test "batch validation failure computes backoff from the post-claim retry_count",
-         %{instance: instance, command: fixture, accounts: accounts} do
-      fixture.command_queue_item
-      |> Ecto.Changeset.change(%{status: :processed})
-      |> Repo.update!()
-
-      base = Application.get_env(:double_entry_ledger, :command_queue)[:base_retry_delay] || 30
-
-      bad = insert_overdraft_command(instance, accounts)
-
-      bad.command_queue_item
-      |> Ecto.Changeset.change(%{
-        status: :occ_timeout,
-        retry_count: 2,
-        next_retry_after: DateTime.add(DateTime.utc_now(), -60, :second)
-      })
-      |> Repo.update!()
-
-      t0 = DateTime.utc_now()
-      {_pid, ref} = start_processor_with_batch(instance.id, DoubleEntryLedger.BatchProcessor)
-      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
-
-      updated = CommandStore.get_by_id(bad.id)
-
-      # The claim bumps retry_count 2 → 3, so the exponential backoff must
-      # be base * 2^3 (≈ base*8s), not base * 2^2 (≈ base*4s). Assert
-      # next_retry_after lands beyond the midpoint of those two delays;
-      # today (no claim) it is computed off retry_count 2 and falls short.
-      midpoint_delay = div(base * 4 + base * 8, 2)
-      threshold = DateTime.add(t0, midpoint_delay, :second)
-
-      assert DateTime.compare(updated.command_queue_item.next_retry_after, threshold) == :gt
-      assert updated.command_queue_item.retry_count == 3
-    end
-
-    test "batch validation failure dead-letters when the claim tips retry_count over the ceiling",
-         %{instance: instance, command: fixture, accounts: accounts} do
-      fixture.command_queue_item
-      |> Ecto.Changeset.change(%{status: :processed})
-      |> Repo.update!()
-
-      max_retries = Application.get_env(:double_entry_ledger, :command_queue)[:max_retries] || 5
-
-      bad = insert_overdraft_command(instance, accounts)
-
-      # One short of the ceiling: today the batch path never claims, so
-      # retry_count stays at (max - 1), the failure stays :failed, and the
-      # command can never dead-letter. With the claim, retry_count is
-      # bumped to max and the failure writer dead-letters it.
-      bad.command_queue_item
-      |> Ecto.Changeset.change(%{
-        status: :occ_timeout,
-        retry_count: max_retries - 1,
-        next_retry_after: DateTime.add(DateTime.utc_now(), -60, :second)
-      })
-      |> Repo.update!()
-
-      {_pid, ref} = start_processor_with_batch(instance.id, DoubleEntryLedger.BatchProcessor)
-
-      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
-
-      updated = CommandStore.get_by_id(bad.id)
       assert updated.command_queue_item.status == :dead_letter
+      assert updated.command_queue_item.next_retry_after == nil
     end
 
-    test "already-:failed command that fails again is handled cleanly (no writer crash)",
+    test "an already-:failed command that fails the fold is dead-lettered cleanly (no writer crash)",
          %{instance: instance, command: fixture, accounts: accounts} do
-      # Regression for a latent crash: when a batched command is already
-      # :failed and fails again, the failure writer's compute_failure_outcome
-      # sees no :status change (:failed → :failed) and today raises a
-      # CaseClauseError, crashing the whole batch write. Claiming first moves
-      # the command to :processing, so the failure always transitions cleanly.
+      # Regression for a latent crash: a batched command already :failed
+      # that fails again once made the failure writer raise a
+      # CaseClauseError (:failed → :failed), crashing the batch write.
+      # Claiming first moves it to :processing, so the write transitions
+      # cleanly.
       fixture.command_queue_item
       |> Ecto.Changeset.change(%{status: :processed})
       |> Repo.update!()
@@ -936,11 +916,7 @@ defmodule DoubleEntryLedger.CommandQueue.InstanceProcessorTest do
 
       updated = CommandStore.get_by_id(bad.id)
 
-      # Clean handling: claimed (retry_count 1 → 2), then written :failed by
-      # the failure writer with the REAL fold reason. Today the writer
-      # crashes, the batch task dies, and the :DOWN handler records a
-      # "Task crashed" error with retry_count left at 1.
-      assert updated.command_queue_item.status == :failed
+      assert updated.command_queue_item.status == :dead_letter
       assert updated.command_queue_item.retry_count == 2
 
       refute Enum.any?(updated.command_queue_item.errors, fn err ->

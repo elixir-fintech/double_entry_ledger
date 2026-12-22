@@ -9,12 +9,15 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   ## Key Functionality
   * **Transaction Creation**: Build Ecto.Multi operations for creating new transactions
   * **Transaction Updates**: Build Ecto.Multi operations for updating existing transactions
-  * **Error Handling**: Manage potential errors such as `Ecto.StaleEntryError` during concurrent updates
+  * **Concurrency**: Lock the accounts' rows in id order before writing them
+    (`lock_accounts/1`), so concurrent writers on shared accounts wait for each
+    other instead of deadlocking; a version check that still fails raises
+    `Ecto.StaleEntryError`, which the builders turn into a step failure
   * **Status Transitions**: Handle transaction status changes with appropriate validations
   ## Usage Examples
   """
 
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2, dynamic: 2]
 
   alias Ecto.Multi
 
@@ -35,9 +38,11 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   Builds an `Ecto.Multi` to create a new transaction. This is used as a building block for more complex
   operations.
 
-  It also handles the `Ecto.StaleEntryError` exception that can be raised when accounts associated
-  with the transaction have been updated in the meantime. In this case it returns an error tuple
-  which is then converted to an Ecto.Multi.failure() to be handled by the caller.
+  It locks the accounts of the transaction's entries (`lock_accounts/1`) before the entries read
+  them, so the balances it writes are the latest committed ones. The accounts' `lock_version`
+  check stays as a backstop against a writer that changes an account without taking that lock:
+  its `Ecto.StaleEntryError` is returned as an error tuple, which becomes an
+  `Ecto.Multi.failure()` for the caller to handle.
 
   ## Parameters
 
@@ -56,6 +61,10 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
     multi
     |> Multi.run(step, fn _, _ ->
       try do
+        # Before the changeset: its entries read their accounts, and the
+        # cascade below updates them in payload order.
+        lock_accounts(entry_account_ids(transaction))
+
         Transaction.changeset(%Transaction{}, transaction)
         |> repo.insert()
       rescue
@@ -73,10 +82,11 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
 
   Behaviour-equivalent to `build_create/4` for the
   `:create_transaction` action: same validations (balanced per
-  currency, ≥2 entries, accounts on same ledger), same
-  optimistic-concurrency semantics (raises `Ecto.StaleEntryError` on
-  `lock_version` mismatch — the OCC retry handler in
-  `OCC.Processor.retry/5` matches it under step `:transaction`).
+  currency, ≥2 entries, accounts on same ledger) and same concurrency
+  handling. Its read of the accounts takes their row locks in id order,
+  as `lock_accounts/1` does, and the `lock_version` check stays as a
+  backstop (raises `Ecto.StaleEntryError` on a mismatch — the OCC retry
+  handler in `OCC.Processor.retry/5` matches it under step `:transaction`).
 
   Used by the `insert_all` config branch of
   `CreateTransactionCommand.build_transaction/4`. Only `:posted` and
@@ -103,8 +113,17 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
        ) do
     account_ids = Enum.map(entries, & &1.account_id)
 
+    # The read takes the accounts' row locks in id order, as
+    # `lock_accounts/1` does, so the balances it returns stay current.
     accounts =
-      repo.all(from(a in Account, prefix: ^@schema_prefix, where: a.id in ^account_ids))
+      repo.all(
+        from(a in Account,
+          prefix: ^@schema_prefix,
+          where: a.id in ^account_ids,
+          order_by: a.id,
+          lock: "FOR NO KEY UPDATE"
+        )
+      )
 
     accounts_by_id = Map.new(accounts, &{&1.id, &1})
 
@@ -176,6 +195,74 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
 
     %{transaction | entries: entries}
   end
+
+  @doc """
+  Takes the row locks of the accounts `account_ids` in id order, inside the
+  caller's transaction, and returns their ids.
+
+  The lock is `FOR NO KEY UPDATE`, the one an UPDATE of the row takes anyway,
+  so it blocks other account writers but not inserts that only reference the
+  account (entries, balance history). PostgreSQL applies `ORDER BY` before the
+  locking clause, so the rows are locked in id order.
+
+  Every writer that changes several accounts takes their locks this way
+  before its first account write. Two writers that share accounts then lock
+  them in the same order and cannot deadlock; locking in payload order,
+  preload order or a query plan's row order can form a cycle, which
+  PostgreSQL breaks by aborting one writer with `40P01 deadlock_detected`.
+  A writer that reads the accounts after this lock also sees their latest
+  committed balances, so its version-checked UPDATE does not go stale.
+
+  It runs through the configured repo (`Repo.Proxy`), as the builders' other
+  reads do (`Repo.preload/3`, the entries' `Repo.get/2`), on the caller's
+  connection inside its transaction. The builders' `repo` argument stays the
+  write path, which is where tests inject failures.
+  """
+  @spec lock_accounts([Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def lock_accounts(account_ids) do
+    ids = Enum.uniq(account_ids)
+    lock_accounts_where(dynamic([a], a.id in ^ids))
+  end
+
+  # The accounts of a stored transaction's entries, locked as in
+  # `lock_accounts/1`.
+  defp lock_transaction_accounts(transaction_id) do
+    entry_accounts =
+      from(e in Entry,
+        prefix: ^@schema_prefix,
+        where: e.transaction_id == ^transaction_id,
+        select: e.account_id
+      )
+
+    lock_accounts_where(dynamic([a], a.id in subquery(entry_accounts)))
+  end
+
+  defp current_status(transaction_id) do
+    Repo.one!(
+      from(t in Transaction,
+        prefix: ^@schema_prefix,
+        where: t.id == ^transaction_id,
+        select: t.status
+      )
+    )
+  end
+
+  defp lock_accounts_where(condition) do
+    Repo.all(
+      from(a in Account,
+        prefix: ^@schema_prefix,
+        where: ^condition,
+        order_by: a.id,
+        lock: "FOR NO KEY UPDATE",
+        select: a.id
+      )
+    )
+  end
+
+  defp entry_account_ids(%{entries: entries}) when is_list(entries),
+    do: entries |> Enum.map(&Map.get(&1, :account_id)) |> Enum.reject(&is_nil/1)
+
+  defp entry_account_ids(_transaction), do: []
 
   # Issues one UPDATE per unique account, scoped by lock_version. A
   # row-count mismatch is mapped to Ecto.StaleEntryError so that the
@@ -275,9 +362,21 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
   Builds an `Ecto.Multi` to update a transaction. This is used as a building block for more complex
   operations.
 
-  It also handles the `Ecto.StaleEntryError` exception that can be raised when accounts associated
-  with the transaction have been updated in the meantime. In this case it returns an error tuple
-  which is then converted to an Ecto.Multi.failure() to be handled by the caller.
+  It locks the accounts of the transaction's stored entries (`lock_accounts/1`) before reloading
+  the entries and accounts, so the balances it writes are the latest committed ones.
+
+  The transaction may have been posted or archived since the caller read it, so its status is read
+  again under those locks, before any balance is checked. Every writer that posts or archives a
+  transaction holds the locks of its accounts, so the status is current until this one is done.
+
+  Two checks stay as a backstop against a writer that does not take the locks: the UPDATE only
+  matches a transaction that is still pending, and the accounts' `lock_version` must not have moved.
+  Either raises `Ecto.StaleEntryError` otherwise. The error is returned as an error tuple, which
+  becomes an `Ecto.Multi.failure()` for the caller to handle; the OCC retry then reads the
+  transaction again.
+
+  A transaction that is already `:posted` or `:archived` is not updated: the step fails with the
+  changeset of `Transaction.finalized_changeset/2`, which carries the status error.
 
   ## Parameters
 
@@ -301,12 +400,20 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
           is_struct(transaction_or_step, Transaction) -> transaction_or_step
           is_atom(transaction_or_step) -> Map.fetch!(changes, transaction_or_step)
         end
+
+      # Before the preload: the cascade below updates the accounts in the
+      # order the preload returns the entries.
+      lock_transaction_accounts(transaction.id)
+
+      # After the locks: a writer they waited for may have finalized the
+      # transaction, and released its hold from the pending balances.
+      transaction =
+        %{transaction | status: current_status(transaction.id)}
         |> Repo.preload([entries: :account], force: true)
 
-      transition = update_transition(transaction, attrs)
-
       try do
-        Transaction.changeset(transaction, attrs, transition)
+        transaction
+        |> update_changeset(attrs)
         |> repo.update()
       rescue
         e in Ecto.StaleEntryError ->
@@ -362,6 +469,34 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreHelper do
       {:ok, count}
     end)
   end
+
+  # A posted or archived transaction has no transition left: its changeset
+  # only carries the status error, so the update fails as a validation error.
+  #
+  # A pending one is updated under a write-time guard, as in the batch
+  # writer's `WHERE t.status = 'pending'`: the UPDATE only matches a
+  # transaction that is still pending. One that another writer posted or
+  # archived since it was read matches no row and raises
+  # `Ecto.StaleEntryError`; the retry then reads it as final.
+  #
+  # `optimistic_lock/3` filters on the field's value, so it is built on the
+  # struct, which is still `:pending`, and not on the changeset, which
+  # already carries the new status. Its incrementer writes that new status.
+  # For an edit that stays pending this is a same-value write, and it is
+  # needed: Ecto skips the UPDATE of a row without field changes, and the
+  # guard with it.
+  @spec update_changeset(Transaction.t(), map()) :: Ecto.Changeset.t()
+  defp update_changeset(%{status: :pending} = transaction, attrs) do
+    changeset = Transaction.changeset(transaction, attrs, update_transition(transaction, attrs))
+    new_status = Ecto.Changeset.get_field(changeset, :status)
+
+    transaction
+    |> Ecto.Changeset.optimistic_lock(:status, fn :pending -> new_status end)
+    |> Ecto.Changeset.merge(changeset)
+  end
+
+  defp update_changeset(transaction, attrs),
+    do: Transaction.finalized_changeset(transaction, attrs)
 
   @spec update_transition(Transaction.t(), map()) :: Types.trx_types()
   defp update_transition(%{status: :pending}, %{status: :posted}), do: :pending_to_posted

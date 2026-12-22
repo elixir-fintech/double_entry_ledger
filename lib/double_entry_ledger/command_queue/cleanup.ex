@@ -43,7 +43,9 @@ defmodule DoubleEntryLedger.CommandQueue.Cleanup do
   """
   @spec perform(t(), Grant.t(), Ecto.Repo.t()) :: {:ok, [Ecto.UUID.t()]} | :lost | :busy
   def perform(cleanup, %Grant{} = grant, repo \\ Repo) do
-    {:ok, Lease.with_grant(grant, repo, &apply_cleanup(cleanup, grant, &1))}
+    grant
+    |> Lease.with_grant(repo, &apply_cleanup(cleanup, grant, &1))
+    |> report_committed()
   rescue
     Lease.LostError -> :lost
     Lease.BusyError -> :busy
@@ -52,10 +54,18 @@ defmodule DoubleEntryLedger.CommandQueue.Cleanup do
   defp apply_cleanup({:revert, ids, _continuation}, grant, repo),
     do: Enum.flat_map(ids, &revert_if_still_mine(&1, grant, repo))
 
-  defp apply_cleanup({:crash_retry, id, reason}, grant, repo) do
-    retry_if_still_mine(id, grant, reason, repo)
-    []
+  defp apply_cleanup({:crash_retry, id, reason}, grant, repo),
+    do: retry_if_still_mine(id, grant, reason, repo)
+
+  # Runs once the fenced transaction has committed, as on the worker's own
+  # failure path, so a crash retry the transaction rolled back is never
+  # reported as a retry or a dead letter.
+  defp report_committed({:retried, command}) do
+    Scheduling.persisted_failure(command)
+    {:ok, []}
   end
+
+  defp report_committed(reverted_ids), do: {:ok, reverted_ids}
 
   defp revert_if_still_mine(id, grant, repo) do
     case reload_if_still_mine(id, grant, repo) do
@@ -77,11 +87,14 @@ defmodule DoubleEntryLedger.CommandQueue.Cleanup do
           :failed
         )
         |> repo.update!()
+        |> then(&{:retried, &1})
 
       :not_mine ->
         Logger.info(
           "command #{id} is no longer :processing under this owner; not rescheduling after crash"
         )
+
+        []
     end
   end
 

@@ -78,13 +78,11 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandMapResponseH
       {:error, :idempotency, %Changeset{data: %IdempotencyKey{}} = changeset, _} ->
         error("Idempotency violation", command_map, changeset)
 
-        Telemetry.command_idempotency_hit(%{
-          action: command_map.action,
-          instance_id: nil,
-          source: command_map.source,
-          source_idempk: command_map.source_idempk,
-          trace_context: command_map.trace_context
-        })
+        Telemetry.command_idempotency_hit(
+          command_map,
+          Changeset.get_field(changeset, :instance_id),
+          command_map.trace_context
+        )
 
         {:error, from_idempotency_key_to_command_map(command_map, changeset)}
 

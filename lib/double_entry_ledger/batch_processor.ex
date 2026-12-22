@@ -38,9 +38,65 @@ defmodule DoubleEntryLedger.BatchProcessor do
   writer can skip the `UPDATE`).
 
   Same-batch dependency detection (`same_batch_dependency/1`) runs
-  before enrichment to catch create→update or update→update
-  collisions on the same `(instance_id, source, source_idempk)`
-  triple and divert them to failures with the appropriate reason.
+  before enrichment to catch create→create, create→update or
+  update→update collisions on the same `(instance_id, source,
+  source_idempk)` triple and divert them to failures with the
+  appropriate reason.
+
+  ## Idempotency keys
+
+  The batch reads the existing keys of its creates and updates in one SELECT
+  per attempt and takes the keys of what it applies in the same database
+  transaction as the rest of the write.
+
+  A command refused because its key already exists is dead-lettered with
+  `:idempotency_violation`, as on the single-command path: keys are never
+  deleted, so a retry would be refused again. A command that repeats the key
+  of an earlier command in the same batch cannot be refused yet, since the
+  earlier command's key is not committed and it may still fail: it waits as
+  `{:duplicate_in_batch, first_command_id}` (queue status `:pending`) and is
+  refused or applied on its retry, after this batch commits.
+
+  Creates follow the single-command path, which takes a create's key with
+  the transaction (see `DoubleEntryLedger.Occ.Occable.build_multi/1`): a
+  create whose key already exists is refused, and every create after the
+  first with the same `(instance_id, source, source_idempk)` in one batch
+  waits, since they share one key. An applied create takes its key; a create
+  that fails takes none.
+
+  A payload the transformer cannot map never becomes mappable on retry, so,
+  as on the single-command path, an unmappable create or update is
+  dead-lettered at once with reason `{:transformer_error, _}` and takes its
+  key with the dead letter: a re-send is refused, and a corrected command is
+  sent with a fresh key. An unmappable command whose key exists is refused;
+  one that follows an earlier command with its key in the batch waits, and
+  so does a mapped command that follows an unmappable one with its key. A
+  create with no entries
+  (`{:transformer_error, :no_entries_provided}`) is a validation failure on
+  the single-command path, so it is dead-lettered and takes no key.
+
+  Updates follow the single-command path's key rule (see
+  `UpdateTransactionCommand.build_transaction/4`): an update whose create
+  is settled (processed, not found, or dead-lettered) is refused with
+  `:idempotency_violation` when its key already exists, and otherwise takes
+  its key in the batch's write — when it is applied, and when it is
+  dead-lettered for a missing or dead-lettered create. An update whose create
+  is not processed yet takes no key and is not refused by one: it waits and
+  must be able to retry.
+
+  ## Updates of a posted or archived transaction
+
+  An update finds its transaction through `pending_transaction_lookup`,
+  which holds pending transactions only: the row is deleted when the
+  transaction is posted or archived, and a transaction created as posted
+  never has one. For updates without a row (and without an existing key) the
+  batch reads the creates' journal events in one more SELECT; when that
+  finds a posted or archived transaction the update fails with
+  `:transaction_not_pending`, otherwise with `:create_command_not_found`. A
+  batch whose updates all have a lookup row does not run that SELECT. A
+  posted or archived transaction is final, so `:transaction_not_pending` is
+  dead-lettered at once and, like every update the transaction rejects on
+  the single-command path, takes no key.
   """
 
   require Logger
@@ -52,13 +108,15 @@ defmodule DoubleEntryLedger.BatchProcessor do
     Balance,
     Command,
     Entry,
+    JournalEvent,
     PendingTransactionLookup,
     Telemetry,
     Transaction
   }
 
+  alias DoubleEntryLedger.Command.IdempotencyKey
   alias DoubleEntryLedger.CommandQueue.{Lease, Scheduling}
-  alias DoubleEntryLedger.Stores.BatchTransactionStoreHelper
+  alias DoubleEntryLedger.Stores.{BatchTransactionStoreHelper, TransactionStoreHelper}
   alias DoubleEntryLedger.Workers.CommandWorker.TransactionCommandTransformer
 
   @schema_prefix DoubleEntryLedger.Config.schema_prefix()
@@ -129,13 +187,47 @@ defmodule DoubleEntryLedger.BatchProcessor do
         }
 
   @typedoc """
-  Reason payload for a failed command. Field/message pairs preserve
-  the surface from `Account.compute_balance_changes/3` and friends.
+  Reason a command fails in the fold. Field/message pairs preserve the
+  surface from `Account.compute_balance_changes/3` and friends.
   """
-  @type failure_reason ::
+  @type fold_failure_reason ::
           {:unbalanced}
           | {:account_not_found, Ecto.UUID.t()}
           | {:balance_change_error, atom(), String.t()}
+
+  @typedoc """
+  Reason payload for a failed command: a fold failure, or a refusal or wait
+  decided before the fold.
+
+    * Extraction: `{:unsupported_action, action}`, `{:transformer_error, reason}`.
+    * Same-batch dependencies, which wait for the named command:
+      `{:create_pending_in_batch, id}`, `{:duplicate_update_in_batch, id}`,
+      `{:duplicate_in_batch, id}`.
+    * Idempotency key: `:idempotency_violation`.
+    * Update enrichment: `:create_command_not_processed` (waits),
+      `:create_command_not_found`, `:create_command_in_dead_letter`,
+      `:transaction_not_pending` (the transaction is posted or archived),
+      `:entry_count_mismatch`, `:entry_account_mismatch`,
+      `:entry_type_changed`.
+
+  `DoubleEntryLedger.Stores.BatchTransactionStoreHelper` maps each reason to
+  the command's queue status.
+  """
+  @type failure_reason ::
+          fold_failure_reason()
+          | {:unsupported_action, atom()}
+          | {:transformer_error, atom()}
+          | {:create_pending_in_batch, Ecto.UUID.t()}
+          | {:duplicate_update_in_batch, Ecto.UUID.t()}
+          | {:duplicate_in_batch, Ecto.UUID.t()}
+          | :idempotency_violation
+          | :create_command_not_processed
+          | :create_command_not_found
+          | :create_command_in_dead_letter
+          | :transaction_not_pending
+          | :entry_count_mismatch
+          | :entry_account_mismatch
+          | :entry_type_changed
 
   @type failure_record :: %{
           required(:command) => Command.t(),
@@ -217,7 +309,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec try_apply_command(map(), command_input()) ::
-          {:ok, map(), success_record()} | {:error, failure_reason()}
+          {:ok, map(), success_record()} | {:error, fold_failure_reason()}
   defp try_apply_command(
          accounts,
          %{action: :update_transaction, transition: transition, entries: entries} = input
@@ -251,7 +343,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end
   end
 
-  @spec assert_balanced([entry()]) :: :ok | {:error, failure_reason()}
+  @spec assert_balanced([entry()]) :: :ok | {:error, fold_failure_reason()}
   defp assert_balanced(entries) do
     case Transaction.assert_balanced(entries) do
       :ok -> :ok
@@ -260,7 +352,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec apply_entries(map(), [entry()], DoubleEntryLedger.Types.trx_types()) ::
-          {:ok, map(), [entry_with_snapshot()]} | {:error, failure_reason()}
+          {:ok, map(), [entry_with_snapshot()]} | {:error, fold_failure_reason()}
   defp apply_entries(accounts, entries, trx) do
     # Reduce_while over entries. Each successful entry advances a *local*
     # accounts copy; if any entry fails, the entire command rolls back —
@@ -279,7 +371,7 @@ defmodule DoubleEntryLedger.BatchProcessor do
   end
 
   @spec apply_entry(map(), entry(), DoubleEntryLedger.Types.trx_types()) ::
-          {:ok, Account.t()} | {:error, failure_reason()}
+          {:ok, Account.t()} | {:error, fold_failure_reason()}
   defp apply_entry(accounts, entry, trx) do
     case Map.fetch(accounts, entry.account_id) do
       {:ok, account} -> apply_balance_change(account, entry, trx)
@@ -343,10 +435,26 @@ defmodule DoubleEntryLedger.BatchProcessor do
       no DB activity.
     * Commands whose `command_map.action` is neither `:create_transaction`
       nor `:update_transaction` become failures with reason
-      `{:unsupported_action, action}`.
+      `{:unsupported_action, action}` and are dead-lettered at once.
     * Commands whose entries can't be extracted via
       `TransactionCommandTransformer.transaction_data_to_transaction_map/2`
-      become failures with reason `{:transformer_error, reason}`.
+      become failures with reason `{:transformer_error, reason}` and are
+      dead-lettered at once; an unmappable command takes its key unless it is
+      refused as a replay. A create with no entries
+      (`{:transformer_error, :no_entries_provided}`) is dead-lettered too but
+      takes no key, as on the single-command path.
+    * A `:create_transaction` whose idempotency key already exists becomes a
+      failure with reason `:idempotency_violation` and is dead-lettered, as
+      on the single-command path. One that repeats the `source` and
+      `source_idempk` of an earlier create in the same batch waits with
+      `{:duplicate_in_batch, first_command_id}` (queue status `:pending`).
+    * An `:update_transaction` whose create is settled and whose idempotency
+      key already exists becomes a failure with reason
+      `:idempotency_violation` and is dead-lettered, as on the
+      single-command path.
+    * Applied creates and updates, and updates dead-lettered for a missing
+      or dead-lettered create, take their key in the same database
+      transaction as the rest of the write.
     * Successful subset is folded with `simulate_batch/2`, then both
       writers run inside `Repo.transaction/1`.
     * On `Ecto.StaleEntryError`: re-preloads accounts, re-runs fold,
@@ -439,6 +547,20 @@ defmodule DoubleEntryLedger.BatchProcessor do
   defp emit_command_spans(processed, batch_duration, batch_size) do
     per_cmd_duration = div(batch_duration, length(processed))
     Enum.each(processed, &emit_command_span(&1.command, per_cmd_duration, batch_size))
+  end
+
+  # A command refused for its idempotency key was dead-lettered in the batch
+  # that just committed; it is reported as the single-command path reports it.
+  defp emit_idempotency_hits(failures) do
+    for %{reason: :idempotency_violation, command: command} <- failures do
+      Telemetry.command_idempotency_hit(
+        command.command_map,
+        command.instance_id,
+        command.trace_context
+      )
+    end
+
+    :ok
   end
 
   # Synthesize the :start/:stop pair `Telemetry.command_process_span/2` emits
@@ -640,8 +762,21 @@ defmodule DoubleEntryLedger.BatchProcessor do
     # create+update (the update can't see the still-uncommitted create)
     # or on multiple updates (double-reversal) both produce diverted
     # failures with a more informative reason than the :create_command_*
-    # check would yield. Idempotent across retries.
+    # check would yield; a repeated create replays the first one's key.
+    # Idempotent across retries.
     {survivors, dep_failures} = same_batch_dependency(command_inputs)
+
+    {unmappable, other_initial_failures} = Enum.split_with(initial_failures, &unmappable?/1)
+
+    # One SELECT for the idempotency keys of every surviving create and
+    # update and every unmappable command, re-read per attempt so a key
+    # taken concurrently since the last attempt is seen. A create whose key
+    # exists is refused here.
+    existing_keys = load_existing_keys(survivors ++ unmappable, repo)
+    {survivors, replay_failures} = refuse_replayed_creates(survivors, existing_keys)
+
+    {survivors, unmappable_failures} =
+      settle_unmappable(survivors, unmappable, existing_keys, commands)
 
     # B4 enrichment: load existing transactions for every surviving
     # :update_transaction input, run per-update validations, fill in
@@ -649,7 +784,8 @@ defmodule DoubleEntryLedger.BatchProcessor do
     # :id+:old_value. Updates that fail validation are diverted to
     # enrich_failures. Re-runs per retry attempt; results are NOT
     # carried across retries.
-    {final_inputs, enrich_failures} = enrich_updates_with_existing(survivors, repo)
+    {final_inputs, enrich_failures} =
+      enrich_updates_with_existing(survivors, existing_keys, repo)
 
     # Preload accounts AFTER enrichment so that update inputs with
     # entries inferred from the existing transaction (e.g., :archived
@@ -677,7 +813,11 @@ defmodule DoubleEntryLedger.BatchProcessor do
 
     write_plan = %{
       successes: successes_with_journal_ids,
-      failures: fold_plan.failures ++ dep_failures ++ enrich_failures ++ initial_failures,
+      failures:
+        fold_plan.failures ++
+          dep_failures ++
+          replay_failures ++
+          unmappable_failures ++ enrich_failures ++ other_initial_failures,
       merged_accounts: fold_plan.merged_accounts
     }
 
@@ -686,6 +826,8 @@ defmodule DoubleEntryLedger.BatchProcessor do
         Enum.each(persisted_failures, fn plan ->
           Scheduling.emit_persisted_failure(plan.command, plan.status, plan.error)
         end)
+
+        emit_idempotency_hits(write_plan.failures)
 
         emit_telemetry(commands, write_plan, attempt)
         {:ok, write_plan}
@@ -723,11 +865,20 @@ defmodule DoubleEntryLedger.BatchProcessor do
   # is converted to `{:error, e}` rather than allowed to crash the batch
   # task — the caller then falls back to per-command processing (plan §8.3),
   # keeping worst-case behaviour no worse than the single-command path.
+  #
+  # Idempotency keys are written first. A key that appeared after the batch
+  # read them (a concurrent single-command write) raises
+  # `Ecto.StaleEntryError`, so the retry re-reads the keys and refuses that
+  # create or update alone instead of aborting the batch.
   @spec do_write(write_plan(), Ecto.Repo.t(), DateTime.t(), Lease.Grant.t() | nil) ::
           {:ok, [BatchTransactionStoreHelper.planned_failure()]} | {:error, term()}
   defp do_write(write_plan, repo, now, grant) do
     repo.transaction(fn ->
       lease_lock(grant, repo)
+      # Account row locks in id order, as every account writer takes them,
+      # so a batch cannot deadlock with another writer on the same accounts.
+      TransactionStoreHelper.lock_accounts(Map.keys(write_plan.merged_accounts))
+      BatchTransactionStoreHelper.write_idempotency_keys(keys_to_take(write_plan), repo)
       BatchTransactionStoreHelper.write_successes(write_plan, repo, now)
       failures = BatchTransactionStoreHelper.write_failures(write_plan.failures, repo, now)
       lease_refresh(grant, repo)
@@ -860,16 +1011,24 @@ defmodule DoubleEntryLedger.BatchProcessor do
   # `pending_transaction_lookup` SELECT, then enrich the input map with
   # `:transaction_id`, `:journal_event_id`, `:transition`, and per-entry
   # `:id` + `:old_value`. Inputs that fail a validation (`:create_command_*`,
-  # `:transaction_not_pending`, `:entry_*`) are diverted to the failure
-  # list; surviving update inputs are returned in their original position
-  # relative to the create inputs (which pass through unchanged).
+  # `:idempotency_violation`, `:transaction_not_pending`, `:entry_*`) are
+  # diverted to the failure list; surviving update inputs are returned in
+  # their original position relative to the create inputs (which pass
+  # through unchanged).
   #
   # Re-runs per retry attempt. Failures are recomputed from scratch each
   # attempt — a transaction may have flipped out of `:pending` between
   # attempts, demoting a candidate-success to `:transaction_not_pending`.
-  @spec enrich_updates_with_existing([command_input()], Ecto.Repo.t()) ::
-          {[command_input()], [failure_record()]}
-  defp enrich_updates_with_existing(command_inputs, repo) do
+  #
+  # An update with no lookup row is checked against the journal events (see
+  # `load_finalized_triples/4`): its transaction may be posted or archived,
+  # which is `:transaction_not_pending` too, not a missing create.
+  @spec enrich_updates_with_existing(
+          [command_input()],
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          Ecto.Repo.t()
+        ) :: {[command_input()], [failure_record()]}
+  defp enrich_updates_with_existing(command_inputs, existing_keys, repo) do
     updates = Enum.filter(command_inputs, &(Map.get(&1, :action) == :update_transaction))
 
     case updates do
@@ -877,43 +1036,62 @@ defmodule DoubleEntryLedger.BatchProcessor do
         {command_inputs, []}
 
       _ ->
-        {enriched_by_cmd_id, failures} = build_enriched_map(updates, repo)
+        {enriched_by_cmd_id, failures} = build_enriched_map(updates, existing_keys, repo)
         {merge_enriched_into_inputs(command_inputs, enriched_by_cmd_id), failures}
     end
   end
 
-  # Load every update target's lookup row in one SELECT, then reduce
-  # over the updates to produce a `cmd.id => enriched_input` map plus a
-  # list of per-update failures (lookup-not-found, validation errors).
-  @spec build_enriched_map([command_input()], Ecto.Repo.t()) ::
-          {%{Ecto.UUID.t() => command_input()}, [failure_record()]}
-  defp build_enriched_map(updates, repo) do
+  # Load every update target's lookup row in one SELECT (and, when an update
+  # has none, the posted or archived transactions in one more), then reduce
+  # over the updates, checking each against the batch's existing idempotency
+  # keys, to produce a `cmd.id => enriched_input` map plus a list of
+  # per-update failures (lookup-not-found, replayed keys, validation errors).
+  @spec build_enriched_map(
+          [command_input()],
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          Ecto.Repo.t()
+        ) :: {%{Ecto.UUID.t() => command_input()}, [failure_record()]}
+  defp build_enriched_map(updates, existing_keys, repo) do
     lookups_by_triple = load_lookups_batched(updates, repo)
+    finalized_triples = load_finalized_triples(updates, lookups_by_triple, existing_keys, repo)
 
     {enriched_map, fails_rev} =
       Enum.reduce(updates, {%{}, []}, fn input, acc ->
-        enrich_one(input, lookups_by_triple, acc)
+        enrich_one(input, lookups_by_triple, finalized_triples, existing_keys, acc)
       end)
 
     {enriched_map, Enum.reverse(fails_rev)}
   end
 
-  # Per-update step: look up the existing tx, pre-validate
-  # (queue-item + tx state), pair entries to existing ones, and
-  # assemble the Stage-2 input. `with` keeps the success path linear
-  # and routes both lookup misses and validation errors to the
-  # failure branch.
-  defp enrich_one(input, lookups_by_triple, {enriched_map, fails}) do
+  # Per-update step: look up the existing tx, check the create command
+  # and the update's idempotency key, validate the tx state, pair entries
+  # to existing ones, and assemble the Stage-2 input. `with` keeps the
+  # success path linear and routes every refusal to the failure branch.
+  #
+  # The order mirrors `UpdateTransactionCommand.build_transaction/4`: an
+  # update whose create is not processed yet waits before its key is checked
+  # (the key is already loaded, but a key never refuses a waiting update);
+  # once the create is settled the key is checked first, so a replay is
+  # refused whether its create is processed, missing, or dead-lettered, and
+  # whether its transaction is still pending or not.
+  defp enrich_one(
+         input,
+         lookups_by_triple,
+         finalized_triples,
+         existing_keys,
+         {enriched_map, fails}
+       ) do
     cmd = input.command
 
-    with {:ok, lookup} <- Map.fetch(lookups_by_triple, triple_for(cmd)),
+    with lookup <- Map.get(lookups_by_triple, triple_for(cmd)),
+         :ok <- await_create(lookup),
+         :ok <- refuse_replay(cmd, existing_keys),
+         :ok <- refuse_finalized(cmd, finalized_triples),
+         :ok <- require_create(lookup),
          {:ok, input} <- pre_validate(input, lookup),
          {:ok, enriched} <- pair_and_build(input, lookup) do
       {Map.put(enriched_map, cmd.id, enriched), fails}
     else
-      :error ->
-        {enriched_map, [failure(cmd, :create_command_not_found) | fails]}
-
       {:error, reason} ->
         {enriched_map, [failure(cmd, reason) | fails]}
 
@@ -971,34 +1149,243 @@ defmodule DoubleEntryLedger.BatchProcessor do
     end)
   end
 
-  # Validate the queue-item and target-transaction state, then
-  # rehydrate the input's `:entries` from the existing transaction
-  # when the transformer stripped them. Updates with status
-  # `:archived` (or `:posted` with no payload entries) arrive with
-  # `input.entries == []` because the schema layer strips entries in
-  # those cases; `effective_entries/2` reconstructs them so the fold
-  # can apply the transition (for `:archived` the new value defaults
-  # to the existing one, which is what reverse_pending consumes).
+  # The triples of the updates that have no lookup row but whose create's
+  # journal event links a posted or archived transaction. The lookup row is
+  # deleted when a transaction leaves `:pending`, and a transaction created
+  # as posted never has one, so "no row" alone cannot tell a final
+  # transaction from a create that never existed.
+  #
+  # One SELECT for the whole batch, and none when every update has a lookup
+  # row. A replayed update is left out: its key refuses it first.
+  # `MapSet.new/1` is called once, as in `load_existing_keys/2`.
+  @spec load_finalized_triples(
+          [command_input()],
+          %{{Ecto.UUID.t(), String.t(), String.t()} => PendingTransactionLookup.t()},
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          Ecto.Repo.t()
+        ) :: MapSet.t({Ecto.UUID.t(), String.t(), String.t()})
+  defp load_finalized_triples(updates, lookups_by_triple, existing_keys, repo) do
+    updates
+    |> Enum.map(& &1.command)
+    |> Enum.reject(&MapSet.member?(existing_keys, idempotency_key(&1)))
+    |> Enum.map(&triple_for/1)
+    |> Enum.reject(&Map.has_key?(lookups_by_triple, &1))
+    |> Enum.uniq()
+    |> select_finalized_triples(repo)
+    |> MapSet.new()
+  end
+
+  # No update without a lookup row, no query. The filter matches the
+  # expression index `idx_journal_events_create_transaction_triple_expr`.
+  @spec select_finalized_triples([{Ecto.UUID.t(), String.t(), String.t()}], Ecto.Repo.t()) ::
+          [{Ecto.UUID.t(), String.t(), String.t()}]
+  defp select_finalized_triples([], _repo), do: []
+
+  defp select_finalized_triples(triples, repo) do
+    where_clause =
+      Enum.reduce(triples, false, fn {iid, src, sidempk}, acc ->
+        dynamic(
+          [je],
+          (je.instance_id == ^iid and
+             fragment("(?->>'action') = 'create_transaction'", je.command_map) and
+             fragment("(?->>'source') = ?", je.command_map, ^src) and
+             fragment("(?->>'source_idempk') = ?", je.command_map, ^sidempk)) or ^acc
+        )
+      end)
+
+    repo.all(
+      from(je in JournalEvent,
+        prefix: ^@schema_prefix,
+        join: t in assoc(je, :transaction),
+        where: ^where_clause,
+        where: t.status in [:posted, :archived],
+        select:
+          {je.instance_id, fragment("?->>'source'", je.command_map),
+           fragment("?->>'source_idempk'", je.command_map)}
+      )
+    )
+  end
+
+  # An update whose create command exists but is neither processed nor
+  # dead-lettered waits for it. A missing lookup row or create command, or
+  # a settled create, passes on to the key check.
+  defp await_create(%{command: %{command_queue_item: %{status: status} = queue_item}})
+       when status not in [:processed, :dead_letter] do
+    {:error, :create_command_not_processed, queue_item.next_retry_after}
+  end
+
+  defp await_create(_lookup), do: :ok
+
+  # The create is settled, so an existing key means this update was already
+  # applied (or dead-lettered) by an earlier batch or the single-command path.
+  defp refuse_replay(cmd, existing_keys) do
+    if MapSet.member?(existing_keys, idempotency_key(cmd)),
+      do: {:error, :idempotency_violation},
+      else: :ok
+  end
+
+  # The update has no lookup row, but its transaction exists and is posted
+  # or archived: it is final, so the update is rejected, not "create not
+  # found".
+  defp refuse_finalized(cmd, finalized_triples) do
+    if MapSet.member?(finalized_triples, triple_for(cmd)),
+      do: {:error, :transaction_not_pending},
+      else: :ok
+  end
+
+  defp require_create(nil), do: {:error, :create_command_not_found}
+  defp require_create(%{command: nil}), do: {:error, :create_command_not_found}
+
+  defp require_create(%{command: %{command_queue_item: %{status: :dead_letter}}}),
+    do: {:error, :create_command_in_dead_letter}
+
+  defp require_create(_lookup), do: :ok
+
+  # Validate the target-transaction state, then rehydrate the input's
+  # `:entries` from the existing transaction when the transformer
+  # stripped them. Updates with status `:archived` (or `:posted` with no
+  # payload entries) arrive with `input.entries == []` because the schema
+  # layer strips entries in those cases; `effective_entries/2`
+  # reconstructs them so the fold can apply the transition (for
+  # `:archived` the new value defaults to the existing one, which is what
+  # reverse_pending consumes).
   defp pre_validate(input, lookup) do
     tx = lookup.transaction
 
-    cond do
-      is_nil(lookup.command) ->
-        {:error, :create_command_not_found}
-
-      lookup.command.command_queue_item.status == :dead_letter ->
-        {:error, :create_command_in_dead_letter}
-
-      lookup.command.command_queue_item.status != :processed ->
-        {:error, :create_command_not_processed,
-         lookup.command.command_queue_item.next_retry_after}
-
-      is_nil(tx) or tx.status != :pending ->
-        {:error, :transaction_not_pending}
-
-      true ->
-        {:ok, %{input | entries: effective_entries(input.entries, tx.entries)}}
+    if is_nil(tx) or tx.status != :pending do
+      {:error, :transaction_not_pending}
+    else
+      {:ok, %{input | entries: effective_entries(input.entries, tx.entries)}}
     end
+  end
+
+  # One SELECT for the idempotency keys of the given commands' inputs or
+  # failures. Returns the `{instance_id, key_hash}` pairs that already exist.
+  # `MapSet.new/1` is called once: building the empty set in a separate
+  # clause gives dialyzer two MapSet representations that break the opaque
+  # contract.
+  @spec load_existing_keys([command_input() | failure_record()], Ecto.Repo.t()) ::
+          MapSet.t({Ecto.UUID.t(), binary()})
+  defp load_existing_keys(command_inputs, repo) do
+    command_inputs |> select_existing_keys(repo) |> MapSet.new()
+  end
+
+  # No commands, no query.
+  @spec select_existing_keys([command_input() | failure_record()], Ecto.Repo.t()) ::
+          [{Ecto.UUID.t(), binary()}]
+  defp select_existing_keys([], _repo), do: []
+
+  defp select_existing_keys(command_inputs, repo) do
+    keys = Enum.map(command_inputs, &idempotency_key(&1.command))
+    instance_ids = keys |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    key_hashes = Enum.map(keys, &elem(&1, 1))
+
+    repo.all(
+      from(k in IdempotencyKey,
+        prefix: ^@schema_prefix,
+        where: k.instance_id in ^instance_ids and k.key_hash in ^key_hashes,
+        select: {k.instance_id, k.key_hash}
+      )
+    )
+  end
+
+  # A create whose key already exists was applied by an earlier batch or
+  # the single-command path: refuse it, as the single path's key insert does.
+  @spec refuse_replayed_creates([command_input()], MapSet.t({Ecto.UUID.t(), binary()})) ::
+          {[command_input()], [failure_record()]}
+  defp refuse_replayed_creates(command_inputs, existing_keys) do
+    {replays, kept} = Enum.split_with(command_inputs, &replayed_create?(&1, existing_keys))
+    {kept, Enum.map(replays, &failure(&1.command, :idempotency_violation))}
+  end
+
+  defp replayed_create?(%{action: :create_transaction, command: cmd}, existing_keys),
+    do: MapSet.member?(existing_keys, idempotency_key(cmd))
+
+  defp replayed_create?(_input, _existing_keys), do: false
+
+  # A command the transformer could not map. A create with no entries is not
+  # one: the single-command path rejects it as a validation failure.
+  @spec unmappable?(failure_record()) :: boolean()
+  defp unmappable?(%{reason: {:transformer_error, reason}}), do: reason != :no_entries_provided
+  defp unmappable?(_failure), do: false
+
+  # Unmappable commands settle as if the batch ran one command after another
+  # in claim order on the single-command path, which commits an unmappable
+  # command's key with its dead letter. One whose key exists is a replay and
+  # is refused. Of the commands left on one key (mapped or not), only the
+  # first in claim order is kept: a later one waits with
+  # `{:duplicate_in_batch, first_command_id}`, since the first's key is not
+  # committed yet. A kept unmappable command keeps its
+  # `{:transformer_error, _}` failure, which dead-letters it and takes its key
+  # in the write. Runs after `refuse_replayed_creates/2`, so no mapped create
+  # left in `command_inputs` has an existing key; a mapped update's existing
+  # key is checked in enrichment, once its create is settled.
+  @spec settle_unmappable(
+          [command_input()],
+          [failure_record()],
+          MapSet.t({Ecto.UUID.t(), binary()}),
+          [Command.t()]
+        ) :: {[command_input()], [failure_record()]}
+  defp settle_unmappable(command_inputs, [], _existing_keys, _commands),
+    do: {command_inputs, []}
+
+  defp settle_unmappable(command_inputs, unmappable, existing_keys, commands) do
+    {replayed, fresh} =
+      Enum.split_with(unmappable, &MapSet.member?(existing_keys, idempotency_key(&1.command)))
+
+    position = commands |> Enum.with_index() |> Map.new(fn {cmd, i} -> {cmd.id, i} end)
+
+    first_by_key =
+      (command_inputs ++ fresh)
+      |> Enum.map(& &1.command)
+      |> Enum.sort_by(&Map.fetch!(position, &1.id))
+      |> Enum.reduce(%{}, fn cmd, acc -> Map.put_new(acc, idempotency_key(cmd), cmd.id) end)
+
+    first? = fn cmd -> Map.fetch!(first_by_key, idempotency_key(cmd)) == cmd.id end
+
+    {kept, waiting_inputs} = Enum.split_with(command_inputs, &first?.(&1.command))
+    {dead_lettered, waiting_unmappable} = Enum.split_with(fresh, &first?.(&1.command))
+
+    refusals = Enum.map(replayed, &failure(&1.command, :idempotency_violation))
+
+    waits =
+      Enum.map(waiting_unmappable ++ waiting_inputs, fn %{command: cmd} ->
+        failure(cmd, {:duplicate_in_batch, Map.fetch!(first_by_key, idempotency_key(cmd))})
+      end)
+
+    {kept, dead_lettered ++ refusals ++ waits}
+  end
+
+  # The keys this write takes: every applied create and update, every
+  # update dead-lettered because its create is missing or dead-lettered, and
+  # every unmappable command dead-lettered by the write. Waiting, refused, and
+  # otherwise failed commands take none (see the moduledoc for how this
+  # mirrors the single-command path).
+  @spec keys_to_take(write_plan()) :: [{Ecto.UUID.t(), binary()}]
+  defp keys_to_take(write_plan) do
+    applied = for %{command: cmd} <- write_plan.successes, do: cmd
+
+    dead_lettered =
+      for %{reason: reason, command: cmd} <- write_plan.failures,
+          reason in [:create_command_not_found, :create_command_in_dead_letter],
+          do: cmd
+
+    unmappable =
+      for failure <- write_plan.failures, unmappable?(failure), do: failure.command
+
+    Enum.map(applied ++ dead_lettered ++ unmappable, &idempotency_key/1)
+  end
+
+  # `{instance_id, key_hash}` of a create or update command, hashed exactly
+  # as the single-command path's `IdempotencyKey.changeset/2` insert.
+  @spec idempotency_key(Command.t()) :: {Ecto.UUID.t(), binary()}
+  defp idempotency_key(%Command{instance_id: instance_id, command_map: command_map}) do
+    key_hash =
+      instance_id
+      |> IdempotencyKey.changeset(command_map)
+      |> Ecto.Changeset.fetch_change!(:key_hash)
+
+    {instance_id, key_hash}
   end
 
   # Match new entries to existing entries by account_id (per-pair
@@ -1086,15 +1473,20 @@ defmodule DoubleEntryLedger.BatchProcessor do
   # Group enriched command_inputs by `(instance_id, source, source_idempk)`.
   # For each group:
   #   * single entry → pass through.
-  #   * create + 1+ updates → keep the create(s), fail every update with
+  #   * create + 1+ updates → keep the first create, fail every update with
   #     `{:create_pending_in_batch, create_command_id}` (update can't see
-  #     the still-uncommitted create's transaction yet).
+  #     the still-uncommitted create's transaction yet) and every later
+  #     create with `{:duplicate_in_batch, first_command_id}`.
   #   * 2+ updates, no create → keep the first update, fail the rest with
   #     `{:duplicate_update_in_batch, first_command_id}` (avoid
   #     double-reversal on the same target transaction).
-  #   * 2+ creates, no update → pass through unchanged. The lookup table's
-  #     unique constraint on `(instance_id, source, source_idempk)` is the
-  #     pre-existing guard for this case.
+  #   * 2+ creates, no update → keep the first create, fail the rest with
+  #     `{:duplicate_in_batch, first_command_id}`. Creates on one triple
+  #     share one idempotency key, so every later one replays the first;
+  #     it waits rather than being refused, since the first may still fail
+  #     and take no key. Its retry, after this batch commits, is refused by
+  #     the first's key or applied. Nothing at write time would catch them:
+  #     posted creates write no lookup row.
   #
   # Idempotent across retries (operates only on static command_input
   # triples). Returns `{kept_inputs_in_original_order, failures}`.
@@ -1142,15 +1534,17 @@ defmodule DoubleEntryLedger.BatchProcessor do
     {MapSet.put(keep_set, input.command.id), fails}
   end
 
-  defp apply_group_classification({:create_collision, creates, updates}, {keep_set, fails}) do
-    [first_create | _] = creates
-
+  defp apply_group_classification(
+         {:create_collision, [first_create | _] = creates, updates},
+         {keep_set, fails}
+       ) do
     update_fails =
       Enum.map(updates, fn input ->
         failure(input.command, {:create_pending_in_batch, first_create.command.id})
       end)
 
-    {add_all_to_keep(creates, keep_set), update_fails ++ fails}
+    {MapSet.put(keep_set, first_create.command.id),
+     update_fails ++ replayed_create_failures(creates) ++ fails}
   end
 
   defp apply_group_classification(
@@ -1165,14 +1559,18 @@ defmodule DoubleEntryLedger.BatchProcessor do
     {MapSet.put(keep_set, first_update.command.id), update_fails ++ fails}
   end
 
-  # All creates share the same triple, no updates. Pass through;
-  # the lookup unique constraint catches it at write time.
-  defp apply_group_classification({:creates_only, creates}, {keep_set, fails}) do
-    {add_all_to_keep(creates, keep_set), fails}
+  # All creates share the same triple, no updates. Keep the first.
+  defp apply_group_classification(
+         {:creates_only, [first_create | _] = creates},
+         {keep_set, fails}
+       ) do
+    {MapSet.put(keep_set, first_create.command.id), replayed_create_failures(creates) ++ fails}
   end
 
-  defp add_all_to_keep(inputs, keep_set) do
-    Enum.reduce(inputs, keep_set, fn input, ks -> MapSet.put(ks, input.command.id) end)
+  # Every create after the first in a same-triple group replays its key and
+  # waits for the first to commit.
+  defp replayed_create_failures([first | replays]) do
+    Enum.map(replays, &failure(&1.command, {:duplicate_in_batch, first.command.id}))
   end
 
   defp failure(%Command{} = cmd, reason), do: %{command: cmd, reason: reason}

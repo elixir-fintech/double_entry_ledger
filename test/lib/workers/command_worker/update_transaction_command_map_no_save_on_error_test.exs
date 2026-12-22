@@ -68,11 +68,30 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
               %Changeset{
                 data: %TransactionCommandMapSchema{},
                 errors: [
-                  create_transaction_event_error: {"create_command_not_found", _},
-                  action: {"invalid in this context", [value: ""]}
+                  create_transaction_event_error: {"create_command_not_found", _}
                 ]
               }} =
                UpdateTransactionCommandMapNoSaveOnError.process(update_transaction_command_map)
+    end
+
+    # A posted transaction is final: the caller gets the transaction's status
+    # error on the payload.
+    test "an update of a posted transaction returns the status error on the payload", ctx do
+      %{command: pending_command} = new_create_transaction_command(ctx, :pending)
+      {:ok, _transaction, _command} = CreateTransactionCommand.process(pending_command)
+
+      {:ok, _transaction, _command} =
+        UpdateTransactionCommandMapNoSaveOnError.process(
+          update_transaction_command_map(ctx, pending_command, :posted)
+        )
+
+      assert {:error, %Changeset{} = changeset} =
+               UpdateTransactionCommandMapNoSaveOnError.process(
+                 update_transaction_command_map(ctx, pending_command, :posted)
+               )
+
+      assert %{payload: %{status: ["cannot update when in :posted state"]}} =
+               Changeset.traverse_errors(changeset, fn {message, _opts} -> message end)
     end
 
     test "return TransactionCommandMap changeset for other errors", ctx do
@@ -120,8 +139,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
       assert %Changeset{
                data: %TransactionCommandMapSchema{},
                errors: [
-                 input_command_map: {"invalid_entry_data", []},
-                 action: {"invalid in this context", [value: ""]}
+                 input_command_map: {"invalid_entry_data", []}
                ]
              } = changeset
     end
@@ -153,8 +171,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
       assert %Changeset{
                data: %TransactionCommandMapSchema{},
                errors: [
-                 input_command_map: {"some_accounts_not_found", []},
-                 action: {"invalid in this context", [value: ""]}
+                 input_command_map: {"some_accounts_not_found", []}
                ]
              } = changeset
     end
@@ -167,8 +184,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
               %Changeset{
                 data: %TransactionCommandMapSchema{},
                 errors: [
-                  create_transaction_event_error: {"create_command_not_processed", _},
-                  action: {"invalid in this context", [value: ""]}
+                  create_transaction_event_error: {"create_command_not_processed", _}
                 ]
               }} =
                UpdateTransactionCommandMapNoSaveOnError.process(update_command)
@@ -190,8 +206,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
               %Changeset{
                 data: %TransactionCommandMapSchema{},
                 errors: [
-                  create_transaction_event_error: {"create_command_not_processed", _},
-                  action: {"invalid in this context", [value: ""]}
+                  create_transaction_event_error: {"create_command_not_processed", _}
                 ]
               }} =
                UpdateTransactionCommandMapNoSaveOnError.process(update_command)
@@ -212,8 +227,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
               %Changeset{
                 data: %TransactionCommandMapSchema{},
                 errors: [
-                  create_transaction_event_error: {"create_command_in_dead_letter", _},
-                  action: {"invalid in this context", [value: ""]}
+                  create_transaction_event_error: {"create_command_in_dead_letter", _}
                 ]
               }} =
                UpdateTransactionCommandMapNoSaveOnError.process(update_command)
@@ -244,7 +258,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMapNoS
       assert {:error,
               %Changeset{
                 data: %TransactionCommandMapSchema{},
-                errors: [occ_timeout: _, action: _]
+                errors: [occ_timeout: _]
               }} =
                UpdateTransactionCommandMapNoSaveOnError.process(
                  update_command,

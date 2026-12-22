@@ -209,6 +209,26 @@ defmodule DoubleEntryLedger.Transaction do
   def terminal?(status) when status in @states, do: false
 
   @doc """
+  Changeset for an update of a transaction that has left `:pending`.
+
+  A `:posted` or `:archived` transaction is final, so the changeset is always
+  invalid: it carries the `:status` error `cannot update when in :posted state`
+  (or `:archived`) and changes no entry.
+
+  ## Parameters
+    - `transaction`: The posted or archived transaction
+    - `attrs`: The attributes of the rejected update
+
+  ## Returns
+    An invalid `Ecto.Changeset` with the status error
+  """
+  @spec finalized_changeset(Transaction.t(), map()) :: Ecto.Changeset.t()
+  def finalized_changeset(%{status: status} = transaction, attrs)
+      when status in @terminal_states do
+    transaction_changeset(transaction, attrs)
+  end
+
+  @doc """
   Pure invariant: sum of debit amounts equals sum of credit amounts per currency.
 
   This is the same business rule that
@@ -360,14 +380,49 @@ defmodule DoubleEntryLedger.Transaction do
     put_assoc(changeset, :entries, updated_entries)
   end
 
+  # Builds the entry changesets in the order of the new entries, so an entry
+  # error sits at the position of the payload entry that caused it (callers
+  # map errors back to the payload by position). Each new entry is paired
+  # with the stored entry on its account; a new entry on an account outside
+  # the transaction is paired with a stored entry that no new entry claimed.
+  # `map_ids_to_entries/3` has checked both lists have the same length, so
+  # every unpaired new entry finds an unclaimed stored entry.
   @spec match_on_account_id([Entry.t()], [map()], Types.trx_types()) :: [Ecto.Changeset.t()]
   defp match_on_account_id(entries, new_entries, transition) do
-    Enum.map(entries, fn entry ->
-      new_entry =
-        Enum.find(new_entries, fn new_entry -> new_entry.account_id == entry.account_id end)
+    {pairs, unclaimed} = Enum.map_reduce(new_entries, entries, &claim_entry/2)
 
-      Entry.update_changeset(entry, Map.put_new(new_entry, :id, entry.id), transition)
-    end)
+    {changesets, _unclaimed} =
+      Enum.map_reduce(pairs, unclaimed, &update_paired_entry(&1, &2, transition))
+
+    changesets
+  end
+
+  # Pairs a new entry with the first not yet claimed stored entry on its
+  # account, or with nil when there is none.
+  @spec claim_entry(map(), [Entry.t()]) :: {{map(), Entry.t() | nil}, [Entry.t()]}
+  defp claim_entry(new_entry, remaining) do
+    case Enum.find_index(remaining, &(&1.account_id == new_entry.account_id)) do
+      nil -> {{new_entry, nil}, remaining}
+      index -> {{new_entry, Enum.at(remaining, index)}, List.delete_at(remaining, index)}
+    end
+  end
+
+  # A new entry with no stored entry on its account moved an entry to another
+  # account, which an update may not do: keep an unclaimed stored entry
+  # unchanged at this position and reject it.
+  @spec update_paired_entry({map(), Entry.t() | nil}, [Entry.t()], Types.trx_types()) ::
+          {Ecto.Changeset.t(), [Entry.t()]}
+  defp update_paired_entry({_new_entry, nil}, [entry | unclaimed], transition) do
+    changeset =
+      entry
+      |> Entry.update_changeset(%{}, transition)
+      |> add_error(:account_id, "cannot change the account of an entry")
+
+    {changeset, unclaimed}
+  end
+
+  defp update_paired_entry({new_entry, entry}, unclaimed, transition) do
+    {Entry.update_changeset(entry, Map.put_new(new_entry, :id, entry.id), transition), unclaimed}
   end
 
   @spec update_posted_at(Ecto.Changeset.t()) :: Ecto.Changeset.t()

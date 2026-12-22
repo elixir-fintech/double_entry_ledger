@@ -7,7 +7,8 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreTest do
   import Mox
 
   import DoubleEntryLedger.{AccountFixtures, InstanceFixtures, TransactionFixtures}
-  alias DoubleEntryLedger.Repo
+  alias DoubleEntryLedger.Command.TransactionData
+  alias DoubleEntryLedger.{Repo, Transaction}
 
   alias DoubleEntryLedger.Stores.{
     AccountStore,
@@ -16,6 +17,7 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreTest do
     TransactionStoreHelper
   }
 
+  alias DoubleEntryLedger.Workers.CommandWorker.TransactionCommandTransformer
   alias Ecto.Multi
 
   doctest TransactionStore
@@ -115,6 +117,55 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreTest do
                  DoubleEntryLedger.MockRepo
                )
                |> Repo.transaction()
+    end
+
+    # Between an update's read of the transaction and its write, another
+    # writer can post or archive it. The update then holds a `:pending`
+    # struct of a final transaction, whose hold is gone from the accounts'
+    # pending balances. `build_update/5` reads the status again once it has
+    # the account locks, so the update is refused for the transaction's
+    # state, not for a balance. The write-time guard behind that read is
+    # covered by `DoubleEntryLedger.Occ.FinalizedUpdateRaceTest`.
+    test "an update holding a pending struct of a transaction posted meanwhile is refused for its state",
+         ctx do
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :posted})
+      balances = balances(ctx)
+
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, %{status: :posted})
+
+      assert errors == [status: {"cannot update when in :posted state", []}]
+      assert balances(ctx) == balances
+      assert Repo.get!(Transaction, outdated.id).status == :posted
+    end
+
+    test "an update holding a pending struct of a transaction archived meanwhile is refused for its state",
+         ctx do
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :archived})
+      balances = balances(ctx)
+
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, %{status: :posted})
+
+      assert errors == [status: {"cannot update when in :archived state", []}]
+      assert balances(ctx) == balances
+      assert Repo.get!(Transaction, outdated.id).status == :archived
+    end
+
+    test "an edit holding a pending struct of a transaction posted meanwhile is refused for its state",
+         ctx do
+      %{transaction: outdated} = create_transaction(ctx, :pending)
+      {:ok, _changes} = update_transaction(outdated, %{status: :posted})
+      balances = balances(ctx)
+
+      assert {:error, :transaction, %Ecto.Changeset{errors: errors}, _changes} =
+               update_transaction(outdated, pending_edit(ctx, 50))
+
+      assert errors == [status: {"cannot update when in :posted state", []}]
+      assert balances(ctx) == balances
+      assert Repo.get!(Transaction, outdated.id).status == :posted
     end
   end
 
@@ -227,5 +278,34 @@ defmodule DoubleEntryLedger.Stores.TransactionStoreTest do
 
       assert length(via_struct) == length(via_id)
     end
+  end
+
+  defp update_transaction(transaction, attrs) do
+    Multi.new()
+    |> TransactionStoreHelper.build_update(:transaction, transaction, attrs, Repo)
+    |> Repo.transaction()
+  end
+
+  # The transaction map of an edit that keeps the transaction pending and
+  # sets both entries of the fixture transaction to `amount`.
+  defp pending_edit(%{instance: instance, accounts: [a1, a2 | _]}, amount) do
+    {:ok, transaction_map} =
+      TransactionCommandTransformer.transaction_data_to_transaction_map(
+        %TransactionData{
+          status: :pending,
+          entries: [
+            %{account_address: a1.address, amount: amount, currency: :EUR},
+            %{account_address: a2.address, amount: amount, currency: :EUR}
+          ]
+        },
+        instance.id
+      )
+
+    transaction_map
+  end
+
+  # Posted, pending and available balances of the first two accounts.
+  defp balances(ctx) do
+    {return_posted_balances(ctx), return_pending_balances(ctx), return_available_balances(ctx)}
   end
 end

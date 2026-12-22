@@ -35,7 +35,7 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMap do
   alias DoubleEntryLedger.{Command, JournalEvent}
   alias DoubleEntryLedger.Repo.Proxy, as: Repo
 
-  alias DoubleEntryLedger.Command.TransactionCommandMap
+  alias DoubleEntryLedger.Command.{IdempotencyKey, TransactionCommandMap}
   alias DoubleEntryLedger.Stores.{CommandStoreHelper, TransactionStoreHelper}
   alias DoubleEntryLedger.Workers.CommandWorker
   alias DoubleEntryLedger.Workers.CommandWorker.UpdateCommandError
@@ -127,6 +127,10 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMap do
   the original create command, updates it with the new data, and marks the command
   processed with the transaction id.
 
+  The update's idempotency key is inserted after the create lookup, unless the
+  create command is not processed yet: the update then waits, and a key committed
+  with that wait would refuse its own retry.
+
   ## Parameters
 
     - `command_map`: An `TransactionCommandMap` struct containing the command details and action type.
@@ -155,12 +159,21 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.UpdateTransactionCommandMap do
       :new_command
     )
     |> Multi.merge(fn
-      %{get_create_transaction_command_transaction: {:error, %UpdateCommandError{} = exception}} ->
+      %{
+        get_create_transaction_command_transaction:
+          {:error, %UpdateCommandError{reason: :create_command_not_processed} = exception}
+      } ->
         Multi.put(Multi.new(), :get_create_transaction_event_error, exception)
 
+      %{get_create_transaction_command_transaction: {:error, %UpdateCommandError{} = exception}} ->
+        Multi.new()
+        |> Multi.insert(:idempotency, IdempotencyKey.changeset(instance_id, command_map))
+        |> Multi.put(:get_create_transaction_event_error, exception)
+
       %{get_create_transaction_command_transaction: create_transaction} ->
-        TransactionStoreHelper.build_update(
-          Multi.new(),
+        Multi.new()
+        |> Multi.insert(:idempotency, IdempotencyKey.changeset(instance_id, command_map))
+        |> TransactionStoreHelper.build_update(
           :transaction,
           create_transaction,
           transaction_map,

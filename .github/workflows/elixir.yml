@@ -19,6 +19,10 @@ jobs:
 
     name: Build and test
     runs-on: ubuntu-22.04
+    # Each load task appends its result row here (test/performance/report.ex);
+    # the last step shows the table on the run's summary page.
+    env:
+      LOAD_REPORT: load_report.md
 
     services:
       postgres:
@@ -35,14 +39,14 @@ jobs:
           --health-retries 5
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Elixir
-      uses: erlef/setup-beam@61e01a43a562a89bfc54c7f9a378ff67b03e4a21 # v1.16.0
+      uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
       with:
         elixir-version: '1.19.5' # [Required] Define the Elixir version
         otp-version: '28.4.1'      # [Required] Define the Erlang/OTP version
     - name: Restore dependencies cache
-      uses: actions/cache@v3
+      uses: actions/cache@v6
       with:
         path: deps
         key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
@@ -63,10 +67,19 @@ jobs:
         MIX_ENV: test
     - name: Run tests
       run: mix test
-    - name: Run features under the insert_all insert path
-      run: mix test --only cucumber
+    # The full suite, not `--only cucumber`: an include overrides an exclude,
+    # so `--only cucumber` would run the @legacy_mock scenarios that
+    # test_helper.exs excludes under insert_all.
+    - name: Run tests under the insert_all insert path
+      run: mix test
       env:
         INSERT_PATH: insert_all
+    # Queued commands go through the BatchProcessor instead of one worker
+    # task per command (config/runtime.exs).
+    - name: Run tests with batching on
+      run: mix test
+      env:
+        BATCH: "on"
     - name: Run load tests
       run: mix load.process 10 10
       env:
@@ -81,3 +94,45 @@ jobs:
       run: mix load.drain 200
       env:
         MIX_ENV: perf
+    # The producer alone: CommandApi.create_from_params/1, no processing.
+    - name: Run enqueue load test
+      run: mix load.enqueue 10 5
+      env:
+        MIX_ENV: perf
+    # Drains pending creates, then updates of them.
+    - name: Run mixed create and update drain load test
+      run: mix load.mixed_drain 200 200
+      env:
+        MIX_ENV: perf
+    # One leased InstanceProcessor per ledger, four ledgers in parallel.
+    - name: Run multi-ledger drain load test
+      run: mix load.multi_drain 4 200
+      env:
+        MIX_ENV: perf
+    # The three drains again with batching on: the processors hand their
+    # commands to the BatchProcessor (config/runtime.exs).
+    - name: Run drain load test with batching on
+      run: mix load.drain 200
+      env:
+        MIX_ENV: perf
+        BATCH: "on"
+    - name: Run mixed create and update drain load test with batching on
+      run: mix load.mixed_drain 200 200
+      env:
+        MIX_ENV: perf
+        BATCH: "on"
+    - name: Run multi-ledger drain load test with batching on
+      run: mix load.multi_drain 4 200
+      env:
+        MIX_ENV: perf
+        BATCH: "on"
+    # Runs random creates through the per-command path and through
+    # BatchProcessor, compares the database after each, and exits non-zero on
+    # a difference. The script creates and migrates its own database.
+    - name: Run batch equivalence check
+      run: mix run --no-start test/performance/batch_equivalence.exs
+      env:
+        MIX_ENV: equiv
+    - name: Show load test results
+      if: always()
+      run: if [ -f "$LOAD_REPORT" ]; then cat "$LOAD_REPORT" >> "$GITHUB_STEP_SUMMARY"; fi

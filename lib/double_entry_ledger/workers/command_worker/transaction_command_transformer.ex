@@ -177,14 +177,16 @@ defmodule DoubleEntryLedger.Workers.CommandWorker.TransactionCommandTransformer 
     {:error, :account_entries_mismatch}
   end
 
+  # Pairs follow the payload's entry order, not the order the accounts load
+  # in: callers map entry errors back to the payload by position.
   defp struct_match_accounts_entries(accounts, entries) do
-    entries_map = Map.new(entries, &{&1.account_address, &1})
+    accounts_map = Map.new(accounts, &{&1.address, &1})
 
     pairs =
-      Enum.map(accounts, fn %Account{address: address} = account ->
-        case Map.get(entries_map, address) do
+      Enum.map(entries, fn %{account_address: address} = entry_data ->
+        case Map.get(accounts_map, address) do
           nil -> throw({:error, :missing_entry_for_account})
-          entry_data -> {account, entry_data}
+          account -> {account, entry_data}
         end
       end)
 

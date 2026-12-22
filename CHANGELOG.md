@@ -6,6 +6,156 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fixed: when two clients finalized the same pending transaction at once,
+  the second was refused for the wrong reason if the accounts held no other
+  pending amount to cover it: a balance error on a queued command, and a
+  changeset with no errors, or only `entries: "can't be blank"`, from
+  `CommandApi`. It now gets `cannot update when in :posted state` (or
+  `:archived`), without a retry. Balances were never affected.
+- Fixed: with batching on, a transaction command the batch refused for
+  unbalanced entries, a balance limit or an unknown account, or an update
+  whose entries did not fit its transaction, was retried with backoff until
+  it ran out of retries, although every retry was refused the same way. It
+  is now dead-lettered at once, as on the single-command path.
+- Changed: the batch no longer retries any command it refuses. A create
+  with no entries and a command whose action the batch cannot write are
+  dead-lettered at once too, so the batch failure writer only dead-letters
+  or defers; transient failures are still retried by the fallback and crash
+  cleanup paths.
+- Fixed: the `[:double_entry_ledger, :command, :idempotency_hit]` event
+  always carried `instance_id: nil`, so metrics or handlers split by
+  instance lost every duplicate a synchronous transaction command hit. It now
+  carries the instance of the refused idempotency key.
+- Fixed: `[:double_entry_ledger, :command, :idempotency_hit]` fired only
+  for duplicates refused on the synchronous path. A duplicate the queue
+  worker or the batch refused was dead-lettered with only a dead-letter
+  event, so idempotency-hit counts missed every re-sent queued command. Both
+  paths now emit it too, with the same metadata, once the dead letter has
+  committed.
+- Fixed: a queued command whose worker task crashed (any raised exception)
+  was rescheduled or dead-lettered without emitting
+  `[:double_entry_ledger, :command, :retry]` or
+  `[:double_entry_ledger, :command, :dead_letter]`, so those failures were
+  invisible to telemetry. A regression in 0.6.0; the events now fire once the
+  crash cleanup has committed, as on the worker's own failure path.
+- Fixed: deleting an instance raised `Ecto.ConstraintError` instead of
+  returning `{:error, changeset}` when the first reference Postgres found
+  was a journal event, idempotency key, queue item or pending transaction
+  lookup. `Instance.delete_changeset/1` now maps every foreign key that can
+  refuse the delete.
+- Changed: a delete refused by the instance's commands reports
+  `commands: "are still associated with this entry"`, the message the
+  accounts and transactions errors already use, instead of the misleading
+  `"does not exist"`.
+- Fixed: **batched processing ignored idempotency keys, so a re-sent command
+  could be applied twice.** This affects 0.5.0 and 0.6.0 with `batch_enabled:
+  true`; per-command processing was not affected. The batch neither wrote nor
+  read keys, so whenever it processed the original command or the re-send:
+  - a re-sent `create_transaction` (same `source` and `source_idempk`) created
+    a second transaction. A re-send was still refused at enqueue while the
+    original transaction was pending, but not when it was created as posted
+    or had since been posted or archived.
+  - a re-sent `update_transaction` (same `update_idempk`) that left the
+    transaction pending was applied again, overwriting any later edit.
+
+  The batch now writes each key in the same database transaction as its
+  command and refuses a command whose key exists. A refused re-send is
+  dead-lettered at once on both paths, instead of being retried first.
+
+  To check for affected data, look for a create key with more than one
+  transaction and for an update key applied more than once (replace
+  `double_entry_ledger` with your `:schema_prefix`):
+
+  ```sql
+  SELECT instance_id,
+         command_map->>'source' AS source,
+         command_map->>'source_idempk' AS source_idempk,
+         count(DISTINCT transaction_id) AS transactions
+  FROM double_entry_ledger.journal_events
+  WHERE command_map->>'action' = 'create_transaction'
+  GROUP BY instance_id, source, source_idempk
+  HAVING count(DISTINCT transaction_id) > 1;
+
+  SELECT instance_id,
+         command_map->>'source' AS source,
+         command_map->>'source_idempk' AS source_idempk,
+         command_map->>'update_idempk' AS update_idempk,
+         count(*) AS times_applied
+  FROM double_entry_ledger.journal_events
+  WHERE command_map->>'action' = 'update_transaction'
+  GROUP BY instance_id, source, source_idempk, update_idempk
+  HAVING count(*) > 1;
+  ```
+
+  Upgrading repairs nothing and adds no keys for the past: a command the
+  batch processed on 0.5.0 or 0.6.0 still has no key, so its first re-send
+  after the upgrade is applied once more. Reverse a duplicate transaction
+  with a correcting transaction, and do not re-send commands from before the
+  upgrade.
+- Fixed: an `update_transaction` processed before its `create_transaction`
+  took its idempotency key while it waited, so its own retry was refused as
+  an idempotency violation and the update ended up dead-lettered. The key is
+  now taken once the create is settled, and the update is processed after
+  the create completes.
+- Fixed: an update of a posted or archived transaction was reported as
+  "create Command not found". `CommandApi.process_from_params` now returns
+  `{:error, changeset}` with the payload's `:status` error `cannot update when
+  in :posted state` (or `:archived`) and saves nothing. A queued update is
+  dead-lettered at once with that reason (`:transaction_not_pending` in
+  batched processing, which used to retry it) and takes no idempotency key.
+- Fixed: an update that moves an entry to another account raised a
+  `BadMapError`. It now returns a changeset with `cannot change the account of
+  an entry` on that payload entry's `:account_id`.
+- Fixed: an update that changes the number of entries returned a changeset
+  with no errors. The payload now carries the `:entry_count` error `cannot
+  change number of entries`.
+- Fixed: the entry errors of a rejected transaction could be reported on the
+  wrong payload entry when the entries were sent in another order than the
+  accounts were loaded (creates) or the entries were stored (updates). Each
+  error now sits on the payload entry that caused it.
+- Fixed: an update of a pending transaction could still apply after another
+  writer posted or archived it, when the two ran at once (two
+  `CommandApi.process_from_params/2` calls, or one alongside the ledger's
+  queue). The update held the transaction as it was read, as `:pending`, and
+  only the accounts were version-checked. So a second post could post the
+  amounts once more (when other holds kept the accounts' pending balances high
+  enough), and an edit could turn a posted transaction back to pending. The
+  update now only writes a transaction that is still pending, and one
+  finalized in the meantime is refused like any update of a finalized
+  transaction (see above).
+- Fixed: two writers that shared accounts could deadlock, and PostgreSQL
+  aborted one of them with `40P01 deadlock_detected`. Each writer locked the
+  accounts in its own order: the order of the payload's entries, of the
+  stored entries, or of the batch's query plan. This happened when writers
+  ran at once (two `CommandApi.process_from_params/2` calls, or one alongside
+  the ledger's queue), for example two transactions listing the same two
+  accounts in opposite order. The aborted synchronous call raised
+  `Postgrex.Error`; an aborted queued command was retried, and an aborted
+  batch fell back to per-command processing. Every writer now takes the row
+  locks of its accounts in id order (`SELECT … ORDER BY id FOR NO KEY
+  UPDATE`) before it writes them. Concurrent writers on the same account now
+  wait for each other instead: per-command and synchronous processing read
+  the accounts after the lock, so they no longer retry on stale account
+  versions; a batch, which reads before its write transaction, still does.
+- Fixed: some failed synchronous transaction commands returned a changeset
+  with a false `action: "invalid in this context"` error next to the real
+  one, and logged it in `changeset_errors`. This hit
+  `CommandApi.process_from_params/2` for an unknown account in either
+  `on_error` mode, and with `on_error: :fail` also for exhausted OCC retries
+  and for an update whose create is missing, unprocessed or dead-lettered.
+  Only the real error is returned now. Nothing stored was affected: these
+  failures roll back.
+- Changed: a queued command whose payload cannot be mapped to a transaction,
+  for example because it names an unknown account, is dead-lettered at once by
+  batched processing instead of being retried, as per-command processing
+  already did. On both paths it now keeps its idempotency key, so a re-send
+  is refused: send the corrected command with a fresh `source_idempk`
+  (create) or `update_idempk` (update). `CommandApi.process_from_params` is
+  unchanged; it returns a changeset and saves nothing.
+- `BatchProcessor.failure_reason/0` now lists every reason a batch reports,
+  including the new `:idempotency_violation` and `{:duplicate_in_batch,
+  command_id}`. The latter marks a copy of a command that is earlier in the
+  same batch; the copy waits and is refused once the original has committed.
 - Fixed: `Instance.validate_account_balances/1` summed debits and credits
   across all currencies, so a surplus in one currency could hide a shortfall
   in another. It now checks each currency on its own. **Breaking:** it and
