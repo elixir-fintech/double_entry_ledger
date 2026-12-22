@@ -335,13 +335,16 @@ defmodule DoubleEntryLedger.Occ.DeadlockTest do
 
   defp post, do: %TransactionData{status: :posted, entries: []}
 
-  # Runs `fun` with the batch's account UPDATE planned as a hash join over a
-  # sequential scan, which visits rows in physical order. That is the plan a
-  # small `accounts` table gets; with other statistics the planner may pick a
-  # nested loop that follows the `VALUES` list, which is in id order. Session
-  # settings on the task's own connection (`Sandbox.unboxed_run/2` holds one
-  # for the whole function), reset before it goes back to the pool.
+  # Runs `fun` with the batch's account UPDATE planned as a hash join that
+  # walks a sequential scan of `accounts`, which visits rows in physical order.
+  # Other plans follow the `VALUES` list, which is in id order: a nested loop,
+  # or a hash join that walks the list, which the planner picks when the
+  # statistics say `accounts` is empty. So the table is analyzed first, with
+  # the test's committed accounts in it. Session settings on the task's own
+  # connection (`Sandbox.unboxed_run/2` holds one for the whole function),
+  # reset before it goes back to the pool.
   defp with_physical_order_plan(fun) do
+    Repo.query!("ANALYZE #{@prefix}.accounts")
     Repo.query!("SET enable_nestloop = off")
     Repo.query!("SET enable_mergejoin = off")
     fun.()
