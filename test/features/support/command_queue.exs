@@ -24,6 +24,7 @@ defmodule DoubleEntryLedger.Features.Support.CommandQueue do
   alias DoubleEntryLedger.CommandQueue.InstanceMonitor
 
   @claim_event [:double_entry_ledger, :command, :claim]
+  @renewed_event [:double_entry_ledger, :lease, :renewed]
 
   # Shorter than the 20 second lease, so a pause nobody ends does not cost
   # the processor its ledger.
@@ -77,14 +78,15 @@ defmodule DoubleEntryLedger.Features.Support.CommandQueue do
   scenario process, or after #{@max_pause} ms.
   """
   @spec pause_claims() :: reference()
-  def pause_claims do
-    ref = make_ref()
-    config = %{scenario: self(), ref: ref}
+  def pause_claims, do: pause_at(@claim_event, :claim_paused)
 
-    :ok = :telemetry.attach(handler_id(ref), @claim_event, &__MODULE__.pause_claim/4, config)
-    ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(handler_id(ref)) end)
-    ref
-  end
+  @doc """
+  Blocks a processor right after it renewed its lease, before it starts its
+  next command. As `pause_claims/0`, with the message
+  `{:renewal_paused, ref, pid, instance_id}`.
+  """
+  @spec pause_renewals() :: reference()
+  def pause_renewals, do: pause_at(@renewed_event, :renewal_paused)
 
   @doc "Lets the paused `pids` go on. Later claims are not paused."
   @spec resume_claims(reference(), [pid()]) :: :ok
@@ -97,9 +99,9 @@ defmodule DoubleEntryLedger.Features.Support.CommandQueue do
   # the `:DOWN` a failed scenario would wait for the pause to run out, since a
   # processor blocked here cannot react to its supervisor's shutdown.
   @doc false
-  def pause_claim(_event, _measurements, metadata, %{scenario: scenario, ref: ref}) do
+  def pause(_event, _measurements, metadata, %{scenario: scenario, ref: ref, message: message}) do
     monitor = Process.monitor(scenario)
-    send(scenario, {:claim_paused, ref, self(), metadata.instance_id})
+    send(scenario, {message, ref, self(), metadata.instance_id})
 
     receive do
       {:resume_claim, ^ref} -> :ok
@@ -111,13 +113,23 @@ defmodule DoubleEntryLedger.Features.Support.CommandQueue do
     Process.demonitor(monitor, [:flush])
   end
 
-  defp handler_id(ref), do: "cucumber-claim-pause-#{inspect(ref)}"
+  defp pause_at(event, message) do
+    ref = make_ref()
+    config = %{scenario: self(), ref: ref, message: message}
 
-  # About five seconds in total.
-  defp wait_until(what, fun, attempts \\ 250)
-  defp wait_until(what, _fun, 0), do: flunk("timed out waiting until #{what}")
+    :ok = :telemetry.attach(handler_id(ref), event, &__MODULE__.pause/4, config)
+    ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(handler_id(ref)) end)
+    ref
+  end
 
-  defp wait_until(what, fun, attempts) do
+  defp handler_id(ref), do: "cucumber-pause-#{inspect(ref)}"
+
+  # About five seconds in total. Public for `Support.Processor`.
+  @doc false
+  def wait_until(what, fun, attempts \\ 250)
+  def wait_until(what, _fun, 0), do: flunk("timed out waiting until #{what}")
+
+  def wait_until(what, fun, attempts) do
     if fun.() do
       :ok
     else
