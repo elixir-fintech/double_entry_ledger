@@ -16,6 +16,7 @@ defmodule DoubleEntryLedger.LoadTesting.Report do
 
   @type result :: %{
           task: String.t(),
+          description: String.t(),
           batching: String.t(),
           commands: non_neg_integer(),
           seconds: float(),
@@ -34,12 +35,22 @@ defmodule DoubleEntryLedger.LoadTesting.Report do
     end
   end
 
-  @doc "The table header and its separator line."
+  @doc "A title, what the table shows, and its column names."
   @spec header() :: String.t()
   def header do
-    "| Task | Batching | Commands | Seconds | Per second | " <>
-      "Latency p50 / p95 / p99 (ms) | Retries | Dead letters | Result |\n" <>
-      "|---|---|---:|---:|---:|---:|---:|---:|---|\n"
+    """
+    ### Load test results
+
+    One row per load task. Commands, Seconds and Per second cover only the \
+    timed phase; setup and pre-fill are not timed. Latency is per command, \
+    from its processing span. A run passes when no call failed, every drained \
+    command ended up processed, and the books balance; retries and speed are \
+    shown, not checked.
+
+    | Task | What it runs | Batching | Commands | Seconds | Per second | \
+    Latency p50 / p95 / p99 (ms) | Retries | Dead letters | Result |
+    |---|---|---|---:|---:|---:|---:|---:|---:|---|
+    """
   end
 
   @doc "One table row for the run."
@@ -47,6 +58,7 @@ defmodule DoubleEntryLedger.LoadTesting.Report do
   def row(%{summary: summary} = result) do
     cells = [
       result.task,
+      result.description,
       result.batching,
       Integer.to_string(result.commands),
       decimals(result.seconds, 2),

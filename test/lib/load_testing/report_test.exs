@@ -14,6 +14,8 @@ defmodule DoubleEntryLedger.LoadTesting.ReportTest do
 
   @passing %{
     task: "load.drain",
+    description:
+      "200 creates enqueued through `CommandApi`, then drained by one leased processor",
     batching: "on (size 50)",
     commands: 200,
     seconds: 0.7,
@@ -29,7 +31,8 @@ defmodule DoubleEntryLedger.LoadTesting.ReportTest do
 
   test "a passing run's row" do
     assert Report.row(@passing) ==
-             "| load.drain | on (size 50) | 200 | 0.70 | 285.7 | 2.1 / 4.0 / 5.2 | 3 | 0 | pass |\n"
+             "| load.drain | 200 creates enqueued through `CommandApi`, then drained by one " <>
+               "leased processor | on (size 50) | 200 | 0.70 | 285.7 | 2.1 / 4.0 / 5.2 | 3 | 0 | pass |\n"
   end
 
   test "a failing run's row lists every failed check" do
@@ -43,7 +46,8 @@ defmodule DoubleEntryLedger.LoadTesting.ReportTest do
 
   test "a run with no commands has a rate of zero" do
     assert Report.row(%{@passing | commands: 0, seconds: 0.0}) ==
-             "| load.drain | on (size 50) | 0 | 0.00 | 0.0 | 2.1 / 4.0 / 5.2 | 3 | 0 | pass |\n"
+             "| load.drain | 200 creates enqueued through `CommandApi`, then drained by one " <>
+               "leased processor | on (size 50) | 0 | 0.00 | 0.0 | 2.1 / 4.0 / 5.2 | 3 | 0 | pass |\n"
   end
 
   test "no completed commands is a failed check" do
@@ -66,6 +70,11 @@ defmodule DoubleEntryLedger.LoadTesting.ReportTest do
     assert Report.finish(second, path) == :ok
 
     assert File.read!(path) == Report.header() <> Report.row(@passing) <> Report.row(second)
+  end
+
+  test "the header explains the table before its column names" do
+    assert Report.header() =~
+             ~r/\A### Load test results\n\nOne row per load task\..*\n\n\| Task \| What it runs \| Batching \|/s
   end
 
   test "a failed run is reported before the task fails", %{path: path} do

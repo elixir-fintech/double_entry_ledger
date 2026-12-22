@@ -66,6 +66,8 @@ defmodule DoubleEntryLedger.LoadTesting do
       seconds,
       &run_transaction/2,
       "load.process",
+      "#{concurrency} workers call the command worker directly for #{seconds} s, " <>
+        "skipping API and queue (synthetic baseline)",
       "load.process — full processing,"
     )
   end
@@ -93,6 +95,8 @@ defmodule DoubleEntryLedger.LoadTesting do
       seconds,
       &enqueue_command/2,
       "load.enqueue",
+      "#{concurrency} workers enqueue through `CommandApi` for #{seconds} s; " <>
+        "nothing is processed",
       "load.enqueue — producer only,"
     )
   end
@@ -102,7 +106,7 @@ defmodule DoubleEntryLedger.LoadTesting do
   # callback decides what each iteration of work does; it must accept
   # `(instance, params)` and return any tuple starting with `:ok` for
   # success.
-  defp run_with_driver(concurrency, seconds, worker_fn, task, banner) do
+  defp run_with_driver(concurrency, seconds, worker_fn, task, description, banner) do
     debit_sum = trunc(100_000 * seconds)
     {:ok, instance} = %Instance{address: "instance:#{System.unique_integer()}"} |> Repo.insert()
     sources = create_debit_sources(concurrency, instance, debit_sum)
@@ -158,6 +162,7 @@ defmodule DoubleEntryLedger.LoadTesting do
 
     Report.finish(%{
       task: task,
+      description: description,
       batching: "n/a",
       commands: successful,
       seconds: seconds * 1.0,
@@ -261,6 +266,9 @@ defmodule DoubleEntryLedger.LoadTesting do
 
     Report.finish(%{
       task: "load.drain",
+      description:
+        "#{prefill_count} creates enqueued through `CommandApi`, " <>
+          "then drained by one leased processor",
       batching: Report.batching(),
       commands: prefill_count,
       seconds: drain_elapsed,
@@ -395,6 +403,9 @@ defmodule DoubleEntryLedger.LoadTesting do
 
     Report.finish(%{
       task: "load.mixed_drain",
+      description:
+        "#{create_count} pending creates drained untimed, " <>
+          "then #{update_count} updates of them drained and timed",
       batching: Report.batching(),
       commands: update_count,
       seconds: drain_elapsed,
@@ -628,6 +639,9 @@ defmodule DoubleEntryLedger.LoadTesting do
 
     Report.finish(%{
       task: "load.multi_drain",
+      description:
+        "#{n_instances} ledgers × #{prefill_per_instance} creates, " <>
+          "one leased processor per ledger, drained in parallel",
       batching: Report.batching(),
       commands: total_commands,
       seconds: aggregate_wall,
