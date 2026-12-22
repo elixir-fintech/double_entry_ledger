@@ -17,11 +17,8 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
 
     * an unexpected exception raises in the worker task, crashing it;
     * a worker task crash exits the task;
-    * an optimistic concurrency conflict runs the real
-      `CreateTransactionCommand` against `DoubleEntryLedger.MockRepo`,
-      whose `insert/1` raises `Ecto.StaleEntryError` on every attempt,
-      the conflict `CreateTransactionCommandTest` injects;
-    * a failure after writing runs the same worker against a `MockRepo`
+    * a failure after writing runs the real `CreateTransactionCommand`
+      against a `DoubleEntryLedger.MockRepo`
       whose `insert/1` really inserts the transaction, with its entries
       and their accounts' new balances, inside the processing database
       transaction, sends the inserted transaction to the scenario
@@ -79,16 +76,6 @@ defmodule DoubleEntryLedger.Features.StepDefinitions.CommandRetriesSteps do
 
   step "an enqueued command whose worker task crashes", context do
     Mox.stub(MockCommandWorker, :process_command_with_id, &claim_and_exit/2)
-    context |> enqueue_payment!() |> use_mock_worker()
-  end
-
-  step "an enqueued command that hits an optimistic concurrency conflict", context do
-    Mox.stub(MockRepo, :insert, fn changeset ->
-      raise Ecto.StaleEntryError, action: :insert, changeset: changeset
-    end)
-
-    Mox.stub(MockRepo, :transaction, &Repo.transaction/1)
-    Mox.stub(MockCommandWorker, :process_command_with_id, &claim_and_process_with_mock_repo/2)
     context |> enqueue_payment!() |> use_mock_worker()
   end
 

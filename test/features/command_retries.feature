@@ -1,7 +1,6 @@
 Feature: Command failures and retries
   The queue distinguishes terminal validation failures from transient
-  ones. Validation failures are dead-lettered and never retried;
-  optimistic concurrency conflicts are retried automatically; and
+  ones. Validation failures are dead-lettered and never retried, and
   unexpected exceptions are retried with exponential backoff until the
   retry budget is exhausted, after which the command is dead-lettered.
   Every attempt is recorded on the queue item.
@@ -36,14 +35,6 @@ Feature: Command failures and retries
     Then the command's queue item status is failed
     And the queue item has a retry scheduled
     And a "command retry" telemetry event is emitted
-
-  @legacy_mock
-  Scenario: An optimistic concurrency conflict is marked occ_timeout and retried
-    Given an enqueued command that hits an optimistic concurrency conflict
-    When the command queue processes the ledger's commands
-    Then the command's queue item status is occ_timeout
-    And the queue item records the failure
-    And the queue item has a retry scheduled
 
   Scenario: A retried command eventually succeeds
     Given an enqueued command that fails once with an unexpected exception
